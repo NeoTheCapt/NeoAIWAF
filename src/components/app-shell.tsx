@@ -16,16 +16,17 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { useI18n } from "@/lib/i18n";
 
 const NAV_ITEMS = [
-  { href: "/", label: "态势总览", icon: LayoutDashboard },
-  { href: "/apps", label: "应用接入", icon: Globe },
-  { href: "/rules", label: "规则管理", icon: Shield },
-  { href: "/logs", label: "日志中心", icon: ScrollText },
-  { href: "/audit", label: "AI 审计", icon: FileSearch },
-  { href: "/chat", label: "AI 助手", icon: MessageSquareText },
-  { href: "/settings", label: "平台配置", icon: Settings },
-];
+  { href: "/", key: "dashboard", icon: LayoutDashboard },
+  { href: "/apps", key: "apps", icon: Globe },
+  { href: "/rules", key: "rules", icon: Shield },
+  { href: "/logs", key: "logs", icon: ScrollText },
+  { href: "/audit", key: "audit", icon: FileSearch },
+  { href: "/chat", key: "chat", icon: MessageSquareText },
+  { href: "/settings", key: "settings", icon: Settings },
+] as const;
 
 function Brand() {
   return (
@@ -45,6 +46,7 @@ function Brand() {
 
 function NavList({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
+  const { t } = useI18n();
   return (
     <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 py-3">
       {NAV_ITEMS.map((item) => {
@@ -68,7 +70,7 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
                 active ? "text-phosphor" : "text-muted-foreground group-hover:text-foreground"
               )}
             />
-            {item.label}
+            {t.nav[item.key]}
             {active && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-phosphor" />}
           </Link>
         );
@@ -78,12 +80,13 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
 }
 
 function EngineStatus() {
+  const { t } = useI18n();
   return (
     <div className="border-t border-sidebar-border px-4 py-3">
       <div className="flex items-center gap-2 font-mono text-[10.5px] uppercase tracking-wider text-muted-foreground">
         <Activity className="h-3.5 w-3.5 text-phosphor" />
         <span className="pulse-dot inline-block h-1.5 w-1.5 rounded-full bg-phosphor" />
-        Engine Online
+        {t.nav.engineOnline}
       </div>
     </div>
   );
@@ -92,6 +95,7 @@ function EngineStatus() {
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [navOpen, setNavOpen] = useState(false);
+  const { t } = useI18n();
   const currentNav =
     NAV_ITEMS.find((item) =>
       item.href === "/" ? pathname === "/" : pathname.startsWith(item.href)
@@ -112,7 +116,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <header className="fixed inset-x-0 top-0 z-40 flex h-14 items-center gap-3 border-b border-sidebar-border bg-sidebar px-4 lg:hidden">
         <button
           type="button"
-          aria-label="打开导航菜单"
+          aria-label={t.nav.openMenu}
           onClick={() => setNavOpen(true)}
           className="flex h-9 w-9 items-center justify-center rounded-md border border-sidebar-border text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
         >
@@ -123,7 +127,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Shield className="h-4 w-4 text-phosphor" />
           </div>
           <div className="text-[13px] font-semibold tracking-wide text-foreground">
-            {currentNav.label}
+            {t.nav[currentNav.key]}
           </div>
         </div>
         <div className="ml-auto flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
@@ -138,7 +142,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           side="left"
           className="flex w-64 flex-col border-sidebar-border bg-sidebar p-0"
         >
-          <SheetTitle className="sr-only">导航菜单</SheetTitle>
+          <SheetTitle className="sr-only">{t.nav.menu}</SheetTitle>
           <div className="flex h-14 items-center border-b border-sidebar-border px-4">
             <Brand />
           </div>

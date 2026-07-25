@@ -1,12 +1,13 @@
 import type { Metadata } from "next";
 import "./globals.css";
 import { AppShell } from "@/components/app-shell";
+import { I18nProvider } from "@/lib/i18n";
 import { Toaster } from "@/components/ui/sonner";
 
 export const metadata: Metadata = {
-  title: "NeoAIWAF · 智能 Web 应用防火墙",
+  title: "NeoAIWAF · AI-Powered Web Application Firewall",
   description:
-    "基于 ModSecurity 引擎与 AI 增强的 Web 应用防火墙平台：反代接入、规则管理、日志审计、AI 分析",
+    "AI-powered WAF platform on a ModSecurity-compatible engine with OWASP CRS: reverse-proxy onboarding, rule management, log auditing, AI analysis · 基于 ModSecurity 兼容引擎与 OWASP CRS 的 AI 增强 Web 应用防火墙平台",
 };
 
 export default function RootLayout({
@@ -17,8 +18,10 @@ export default function RootLayout({
   return (
     <html lang="zh-CN" className="dark">
       <body className="antialiased">
-        <AppShell>{children}</AppShell>
-        <Toaster position="top-right" theme="dark" />
+        <I18nProvider>
+          <AppShell>{children}</AppShell>
+          <Toaster position="top-right" theme="dark" />
+        </I18nProvider>
       </body>
     </html>
   );

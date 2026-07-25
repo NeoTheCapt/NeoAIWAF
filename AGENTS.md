@@ -51,7 +51,8 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 │   │   │   ├── tools.ts                 # AI 工具注册表（11 读 + 10 写，写操作快照+回滚）
 │   │   │   └── orchestrator.ts          # tool_call 协议编排、确认挂起、SSE 事件流
 │   │   ├── llm.ts                       # LLMClient 工厂 + sseResponse 工具
-│   │   └── llm/provider.ts              # 多 provider 调用层（coze-default/openai-compatible/anthropic）
+│   │   ├── llm/provider.ts              # 多 provider 调用层（coze-default/openai-compatible/anthropic）
+│   │   └── i18n/                        # 多语言：zh-CN.ts(基线/类型源) + en-US.ts(同构) + index.tsx(Provider/useI18n, localStorage 持久化)
 │   └── storage/database/shared/schema.ts# Drizzle 表结构（改动后 coze-coding-ai db upgrade）
 ├── crs-data/                            # CRS 4.28.0 原版资源：crs-rules.json（321 条种子）+ 25 个 .data 文件
 ├── scripts/import-crs.mjs               # CRS tarball → crs-data 收录工具（可重跑）
@@ -131,6 +132,19 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 ### Hydration 问题防范
 
 - 动态数据（时间、随机 ID）仅在 client + useEffect 后渲染；禁止 head 标签，用 metadata / globals.css @import。
+
+### 多语言（i18n）规范
+
+- 前端文案一律走 `useI18n()` 的 `t` 对象，禁止在 JSX 中写死中文/英文。
+- 新增文案 key：先加 `zh-CN.ts`（基线，Messages 类型来源），再镜像到 `en-US.ts`（同构，TS 会强制校验）；占位符用 `{name}` + `fmt()` 插值。
+- 发给 LLM 的 prompt（chat 模板、日志移交）保留中文硬编码，不参与 i18n；API 后端错误信息保持中文。
+- 语言切换入口在设置页，持久化于 localStorage（`neoaiwaf-lang`），默认 zh-CN，挂载后经 useEffect 应用避免 hydration 不一致。
+
+### 移动端响应式规范
+
+- 布局断点：`lg` 以下隐藏固定侧边栏，使用顶部栏 + Sheet 抽屉导航（AppShell 已封装）。
+- 数据表格必须包裹 `overflow-x-auto` + `min-w-*`，禁止窄屏挤压列；抽屉/弹窗宽度用 `w-full sm:w-[Npx]`。
+- 多列表单/网格默认 `grid-cols-1`，`sm:` 起恢复多列；页头按钮组允许 `flex-wrap` 换行。
 
 ## 验证
 

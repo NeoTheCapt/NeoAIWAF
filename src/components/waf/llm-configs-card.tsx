@@ -27,6 +27,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { useI18n } from "@/lib/i18n";
 
 interface LLMConfig {
   id: string;
@@ -86,6 +87,7 @@ const EMPTY_FORM: FormState = {
 };
 
 export function LLMConfigsCard() {
+  const { t } = useI18n();
   const [configs, setConfigs] = useState<LLMConfig[] | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
@@ -96,7 +98,8 @@ export function LLMConfigsCard() {
     const res = await fetch("/api/llm-configs", { cache: "no-store" });
     const json = (await res.json()) as ApiJson<LLMConfig[]>;
     if (json.success && json.data) setConfigs(json.data);
-    else toast.error(json.error ?? "加载模型配置失败");
+    else toast.error(json.error ?? t.llm.loadFailed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -131,15 +134,15 @@ export function LLMConfigsCard() {
   }
 
   async function save() {
-    if (!form.name.trim()) return toast.error("请填写配置名称");
-    if (!form.base_url.trim()) return toast.error("请填写接口地址");
-    if (!form.model.trim()) return toast.error("请填写模型名称");
+    if (!form.name.trim()) return toast.error(t.llm.nameRequired);
+    if (!form.base_url.trim()) return toast.error(t.llm.baseUrlRequired);
+    if (!form.model.trim()) return toast.error(t.llm.modelRequired);
     let extraParams: Record<string, unknown> | undefined;
     if (form.extra_params.trim()) {
       try {
         extraParams = JSON.parse(form.extra_params) as Record<string, unknown>;
       } catch {
-        return toast.error("额外参数不是合法 JSON");
+        return toast.error(t.llm.extraInvalid);
       }
     }
     setSaving(true);
@@ -167,8 +170,8 @@ export function LLMConfigsCard() {
         });
     const json = (await res.json()) as ApiJson<unknown>;
     setSaving(false);
-    if (!json.success) return toast.error(json.error ?? "保存失败");
-    toast.success(form.id ? "配置已更新" : "配置已创建");
+    if (!json.success) return toast.error(json.error ?? t.llm.saveFailed);
+    toast.success(form.id ? t.llm.updated : t.llm.created);
     setDialogOpen(false);
     load();
   }
@@ -176,16 +179,16 @@ export function LLMConfigsCard() {
   async function remove(id: string) {
     const res = await fetch(`/api/llm-configs/${id}`, { method: "DELETE" });
     const json = (await res.json()) as ApiJson<unknown>;
-    if (!json.success) return toast.error(json.error ?? "删除失败");
-    toast.success("配置已删除");
+    if (!json.success) return toast.error(json.error ?? t.llm.deleteFailed);
+    toast.success(t.llm.deleted);
     load();
   }
 
   async function setDefault(id: string) {
     const res = await fetch(`/api/llm-configs/${id}?action=default`, { method: "POST" });
     const json = (await res.json()) as ApiJson<unknown>;
-    if (!json.success) return toast.error(json.error ?? "设置失败");
-    toast.success("已切换默认模型");
+    if (!json.success) return toast.error(json.error ?? t.llm.setFailed);
+    toast.success(t.llm.defaultSwitched);
     load();
   }
 
@@ -196,7 +199,7 @@ export function LLMConfigsCard() {
       body: JSON.stringify({ enabled: !cfg.enabled }),
     });
     const json = (await res.json()) as ApiJson<unknown>;
-    if (!json.success) return toast.error(json.error ?? "操作失败");
+    if (!json.success) return toast.error(json.error ?? t.llm.opFailed);
     load();
   }
 
@@ -206,11 +209,11 @@ export function LLMConfigsCard() {
       const res = await fetch(`/api/llm-configs/${cfg.id}?action=test`, { method: "POST" });
       const json = (await res.json()) as ApiJson<{ ok: boolean; latencyMs: number; reply?: string; error?: string }>;
       if (json.success && json.data?.ok) {
-        toast.success(`连接成功 · ${json.data.latencyMs}ms`, {
-          description: json.data.reply ? `模型回复：${json.data.reply}` : undefined,
+        toast.success(t.llm.testOk.replace("{ms}", String(json.data.latencyMs)), {
+          description: json.data.reply ? t.llm.testReply.replace("{reply}", json.data.reply) : undefined,
         });
       } else {
-        toast.error("连接失败", { description: json.data?.error ?? json.error ?? "未知错误" });
+        toast.error(t.llm.testFail, { description: json.data?.error ?? json.error ?? t.llm.unknownError });
       }
     } finally {
       setTestingId(null);
@@ -221,21 +224,21 @@ export function LLMConfigsCard() {
     <Card className="border-border bg-card">
       <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
         <div className="min-w-0 flex-1 basis-52">
-          <CardTitle className="text-[14px]">AI 模型配置</CardTitle>
+          <CardTitle className="text-[14px]">{t.llm.title}</CardTitle>
           <CardDescription className="text-[12px]">
-            配置自定义大模型接口（OpenAI 兼容 / Anthropic），启用后 AI 助手、规则生成、审计统一走默认配置；未配置时使用平台内置模型
+            {t.llm.description}
           </CardDescription>
         </div>
         <Button size="sm" variant="outline" className="border-border" onClick={openCreate}>
           <Plus className="mr-1 h-3.5 w-3.5" />
-          新增配置
+          {t.llm.add}
         </Button>
       </CardHeader>
       <CardContent className="space-y-2">
-        {configs === null && <p className="text-[12px] text-muted-foreground">加载中…</p>}
+        {configs === null && <p className="text-[12px] text-muted-foreground">{t.common.loading}</p>}
         {configs !== null && configs.length === 0 && (
           <p className="border border-dashed border-border px-3 py-4 text-center text-[12px] text-muted-foreground">
-            暂无自定义配置，AI 功能当前使用平台内置模型
+            {t.llm.empty}
           </p>
         )}
         {(configs ?? []).map((cfg) => (
@@ -251,16 +254,18 @@ export function LLMConfigsCard() {
                 </Badge>
                 {cfg.is_default && (
                   <Badge className="bg-phosphor/15 font-mono text-[10px] text-phosphor hover:bg-phosphor/15">
-                    默认
+                    {t.llm.defaultBadge}
                   </Badge>
                 )}
               </div>
               <p className="mt-0.5 truncate font-mono text-[11.5px] text-muted-foreground">
                 {cfg.model} · {cfg.base_url}
-                {cfg.has_api_key ? ` · 密钥 ${cfg.api_key_masked}` : " · 未设密钥"}
+                {cfg.has_api_key
+                  ? t.llm.keyMasked.replace("{masked}", cfg.api_key_masked ?? "")
+                  : t.llm.keyUnset}
               </p>
             </div>
-            <Switch checked={cfg.enabled} onCheckedChange={() => toggleEnabled(cfg)} aria-label="启用" />
+            <Switch checked={cfg.enabled} onCheckedChange={() => toggleEnabled(cfg)} aria-label={t.llm.switchAria} />
             <Button
               size="sm"
               variant="ghost"
@@ -269,7 +274,7 @@ export function LLMConfigsCard() {
               onClick={() => test(cfg)}
             >
               {testingId === cfg.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cable className="h-3.5 w-3.5" />}
-              <span className="ml-1">测试</span>
+              <span className="ml-1">{t.llm.test}</span>
             </Button>
             {!cfg.is_default && (
               <Button
@@ -279,7 +284,7 @@ export function LLMConfigsCard() {
                 onClick={() => setDefault(cfg.id)}
               >
                 <Star className="h-3.5 w-3.5" />
-                <span className="ml-1">设为默认</span>
+                <span className="ml-1">{t.llm.setDefault}</span>
               </Button>
             )}
             <Button size="icon" variant="ghost" className="h-7 w-7 text-muted-foreground hover:text-foreground" onClick={() => openEdit(cfg)}>
@@ -295,17 +300,17 @@ export function LLMConfigsCard() {
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
         <DialogContent className="border-border bg-card sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle className="text-[15px]">{form.id ? "编辑模型配置" : "新增模型配置"}</DialogTitle>
+            <DialogTitle className="text-[15px]">{form.id ? t.llm.dialogTitleEdit : t.llm.dialogTitleNew}</DialogTitle>
             <DialogDescription className="text-[12px]">
-              支持 OpenAI 兼容（/chat/completions）与 Anthropic（/v1/messages）接口协议
+              {t.llm.dialogDesc}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3.5">
             <div className="space-y-1.5">
-              <Label className="text-[12.5px]">服务商预设</Label>
+              <Label className="text-[12.5px]">{t.llm.presetLabel}</Label>
               <Select onValueChange={applyPreset}>
                 <SelectTrigger className="h-8 border-input bg-raised text-[12.5px]">
-                  <SelectValue placeholder="选择常见服务商自动填充（可再修改）" />
+                  <SelectValue placeholder={t.llm.presetPlaceholder} />
                 </SelectTrigger>
                 <SelectContent className="border-border bg-popover">
                   {PRESETS.map((p) => (
@@ -318,16 +323,16 @@ export function LLMConfigsCard() {
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label className="text-[12.5px]">配置名称</Label>
+                <Label className="text-[12.5px]">{t.llm.fieldName}</Label>
                 <Input
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  placeholder="如：DeepSeek 生产"
+                  placeholder={t.llm.namePlaceholder}
                   className="h-8 border-input bg-raised text-[12.5px]"
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-[12.5px]">接口类型</Label>
+                <Label className="text-[12.5px]">{t.llm.fieldProvider}</Label>
                 <Select
                   value={form.provider}
                   onValueChange={(v) => setForm({ ...form, provider: v as FormState["provider"] })}
@@ -336,14 +341,14 @@ export function LLMConfigsCard() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent className="border-border bg-popover">
-                    <SelectItem value="openai-compatible" className="text-[12.5px]">OpenAI 兼容</SelectItem>
+                    <SelectItem value="openai-compatible" className="text-[12.5px]">{t.llm.providerOpenai}</SelectItem>
                     <SelectItem value="anthropic" className="text-[12.5px]">Anthropic</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
             </div>
             <div className="space-y-1.5">
-              <Label className="text-[12.5px]">接口地址 (Base URL)</Label>
+              <Label className="text-[12.5px]">{t.llm.fieldBaseUrl}</Label>
               <Input
                 value={form.base_url}
                 onChange={(e) => setForm({ ...form, base_url: e.target.value })}
@@ -352,7 +357,7 @@ export function LLMConfigsCard() {
               />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-[12.5px]">API Key{form.id ? "（留空保持不变）" : ""}</Label>
+              <Label className="text-[12.5px]">{t.llm.fieldApiKey}{form.id ? t.llm.apiKeyKeep : ""}</Label>
               <Input
                 type="password"
                 value={form.api_key}
@@ -363,7 +368,7 @@ export function LLMConfigsCard() {
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="space-y-1.5">
-                <Label className="text-[12.5px]">模型</Label>
+                <Label className="text-[12.5px]">{t.llm.fieldModel}</Label>
                 <Input
                   value={form.model}
                   onChange={(e) => setForm({ ...form, model: e.target.value })}
@@ -390,13 +395,13 @@ export function LLMConfigsCard() {
                   min="1"
                   value={form.max_tokens}
                   onChange={(e) => setForm({ ...form, max_tokens: e.target.value })}
-                  placeholder="默认"
+                  placeholder={t.llm.tempDefault}
                   className="h-8 border-input bg-raised font-mono text-[12.5px]"
                 />
               </div>
             </div>
             <div className="space-y-1.5">
-              <Label className="text-[12.5px]">额外参数 (JSON，可选)</Label>
+              <Label className="text-[12.5px]">{t.llm.fieldExtra}</Label>
               <Textarea
                 value={form.extra_params}
                 onChange={(e) => setForm({ ...form, extra_params: e.target.value })}
@@ -405,13 +410,13 @@ export function LLMConfigsCard() {
               />
             </div>
             <div className="flex items-center justify-between">
-              <Label className="text-[12.5px]">设为默认模型</Label>
+              <Label className="text-[12.5px]">{t.llm.setAsDefault}</Label>
               <Switch checked={form.is_default} onCheckedChange={(v) => setForm({ ...form, is_default: v })} />
             </div>
           </div>
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => setDialogOpen(false)}>
-              取消
+              {t.llm.cancel}
             </Button>
             <Button
               size="sm"
@@ -419,7 +424,7 @@ export function LLMConfigsCard() {
               disabled={saving}
               onClick={save}
             >
-              {saving ? "保存中…" : "保存配置"}
+              {saving ? t.llm.saving : t.llm.saveConfig}
             </Button>
           </DialogFooter>
         </DialogContent>

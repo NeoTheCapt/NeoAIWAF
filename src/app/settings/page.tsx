@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { LLMConfigsCard } from "@/components/waf/llm-configs-card";
+import { useI18n, type Lang } from "@/lib/i18n";
 
 interface SettingsState {
   engine_mode: string;
@@ -34,6 +35,7 @@ interface ApiJson<T> {
 }
 
 export default function SettingsPage() {
+  const { t, lang, setLang } = useI18n();
   const [settings, setSettings] = useState<SettingsState | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -50,8 +52,9 @@ export default function SettingsPage() {
         log_retention_days: Number(s.log_retention_days ?? 30),
       });
     } else {
-      toast.error(json.error ?? "加载配置失败");
+      toast.error(json.error ?? t.settings.loadFailed);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -66,7 +69,7 @@ export default function SettingsPage() {
     });
     const json = (await res.json()) as ApiJson<unknown>;
     if (!json.success) {
-      toast.error(json.error ?? "保存失败");
+      toast.error(json.error ?? t.settings.saveFailed);
       return false;
     }
     return true;
@@ -83,13 +86,13 @@ export default function SettingsPage() {
       saveKey("log_retention_days", settings.log_retention_days),
     ]);
     setSaving(false);
-    if (results.every(Boolean)) toast.success("平台配置已保存");
+    if (results.every(Boolean)) toast.success(t.settings.saved);
   }
 
   if (!settings) {
     return (
       <div>
-        <PageHeader title="平台设置" description="引擎工作模式、检测灵敏度与数据保留策略" />
+        <PageHeader title={t.settings.title} description={t.settings.description} />
         <Skeleton className="h-96 w-full bg-muted/40" />
       </div>
     );
@@ -97,7 +100,7 @@ export default function SettingsPage() {
 
   return (
     <div>
-      <PageHeader title="平台设置" description="引擎工作模式、检测灵敏度与数据保留策略">
+      <PageHeader title={t.settings.title} description={t.settings.description}>
         <Button
           onClick={saveAll}
           disabled={saving}
@@ -105,26 +108,47 @@ export default function SettingsPage() {
           className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
         >
           <Save className="mr-1 h-3.5 w-3.5" />
-          {saving ? "保存中…" : "保存全部"}
+          {saving ? t.settings.saving : t.settings.saveAll}
         </Button>
       </PageHeader>
 
       <div className="grid max-w-3xl grid-cols-1 gap-4">
+        <Card className="border-border bg-card">
+          <CardHeader>
+            <CardTitle className="text-[14px]">{t.settings.langTitle}</CardTitle>
+            <CardDescription className="text-[12px]">{t.settings.langDesc}</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="flex items-center justify-between gap-4">
+              <Label className="text-[13px]">{t.settings.langLabel}</Label>
+              <Select value={lang} onValueChange={(v) => setLang(v as Lang)}>
+                <SelectTrigger className="h-8 w-44 border-input bg-raised text-[12.5px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="border-border bg-popover">
+                  <SelectItem value="zh-CN">简体中文</SelectItem>
+                  <SelectItem value="en-US">English</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </CardContent>
+        </Card>
+
         <LLMConfigsCard />
 
         <Card className="border-border bg-card">
           <CardHeader>
-            <CardTitle className="text-[14px]">检测引擎</CardTitle>
+            <CardTitle className="text-[14px]">{t.settings.engineTitle}</CardTitle>
             <CardDescription className="text-[12px]">
-              控制 SecRule 引擎全局行为（各接入应用可单独覆盖为检测模式）
+              {t.settings.engineDesc}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-5">
             <div className="flex items-center justify-between gap-4">
               <div>
-                <Label className="text-[13px]">引擎模式</Label>
+                <Label className="text-[13px]">{t.settings.engineMode}</Label>
                 <p className="mt-0.5 text-[12px] text-muted-foreground">
-                  On = 实时拦截；DetectionOnly = 只检测记录不阻断
+                  {t.settings.engineModeDesc}
                 </p>
               </div>
               <Select
@@ -135,17 +159,17 @@ export default function SettingsPage() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent className="border-border bg-popover">
-                  <SelectItem value="on">On · 防护模式</SelectItem>
-                  <SelectItem value="detection">DetectionOnly · 检测模式</SelectItem>
+                  <SelectItem value="on">{t.settings.modeOn}</SelectItem>
+                  <SelectItem value="detection">{t.settings.modeDetection}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
 
             <div className="flex items-center justify-between gap-4">
               <div>
-                <Label className="text-[13px]">严苛等级 (Paranoia Level)</Label>
+                <Label className="text-[13px]">{t.settings.plTitle}</Label>
                 <p className="mt-0.5 text-[12px] text-muted-foreground">
-                  PL1 默认推荐，等级越高检测越严格、误报越多
+                  {t.settings.plDesc}
                 </p>
               </div>
               <Select
@@ -156,19 +180,19 @@ export default function SettingsPage() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent className="border-border bg-popover">
-                  <SelectItem value="1">PL1 · 默认</SelectItem>
-                  <SelectItem value="2">PL2 · 严格</SelectItem>
-                  <SelectItem value="3">PL3 · 高强度</SelectItem>
-                  <SelectItem value="4">PL4 · 偏执</SelectItem>
+                  <SelectItem value="1">{t.settings.pl1}</SelectItem>
+                  <SelectItem value="2">{t.settings.pl2}</SelectItem>
+                  <SelectItem value="3">{t.settings.pl3}</SelectItem>
+                  <SelectItem value="4">{t.settings.pl4}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
 
             <div className="flex items-center justify-between gap-4">
               <div>
-                <Label className="text-[13px]">异常评分阈值</Label>
+                <Label className="text-[13px]">{t.settings.thresholdTitle}</Label>
                 <p className="mt-0.5 text-[12px] text-muted-foreground">
-                  单请求累计异常评分超过该值时判定为攻击（供评分模式使用）
+                  {t.settings.thresholdDesc}
                 </p>
               </div>
               <Input
@@ -187,17 +211,17 @@ export default function SettingsPage() {
 
         <Card className="border-border bg-card">
           <CardHeader>
-            <CardTitle className="text-[14px]">AI 与数据</CardTitle>
+            <CardTitle className="text-[14px]">{t.settings.aiDataTitle}</CardTitle>
             <CardDescription className="text-[12px]">
-              AI 增强能力开关与日志数据保留策略
+              {t.settings.aiDataDesc}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-5">
             <div className="flex items-center justify-between gap-4">
               <div>
-                <Label className="text-[13px]">AI 审计与规则生成</Label>
+                <Label className="text-[13px]">{t.settings.aiToggleTitle}</Label>
                 <p className="mt-0.5 text-[12px] text-muted-foreground">
-                  关闭后 AI 审计、AI 规则生成功能将不可用
+                  {t.settings.aiToggleDesc}
                 </p>
               </div>
               <Switch
@@ -208,9 +232,9 @@ export default function SettingsPage() {
 
             <div className="flex items-center justify-between gap-4">
               <div>
-                <Label className="text-[13px]">日志保留天数</Label>
+                <Label className="text-[13px]">{t.settings.retentionTitle}</Label>
                 <p className="mt-0.5 text-[12px] text-muted-foreground">
-                  访问与拦截日志的最长保留周期
+                  {t.settings.retentionDesc}
                 </p>
               </div>
               <Input

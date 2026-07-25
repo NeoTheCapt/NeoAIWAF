@@ -34,6 +34,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatTime, formatNumber } from "@/lib/format";
 import { categoryLabel } from "@/components/waf/badges";
+import { useI18n } from "@/lib/i18n";
 
 interface StatsData {
   totals: {
@@ -74,17 +75,19 @@ const CHART_TOOLTIP_STYLE = {
 export default function DashboardPage() {
   const [data, setData] = useState<StatsData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { t } = useI18n();
 
   const load = useCallback(async () => {
     try {
       const res = await fetch("/api/stats", { cache: "no-store" });
       const json = (await res.json()) as { success: boolean; data?: StatsData; error?: string };
-      if (!json.success || !json.data) throw new Error(json.error ?? "加载失败");
+      if (!json.success || !json.data) throw new Error(json.error ?? t.dashboard.loadFailed);
       setData(json.data);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "加载失败");
+      setError(err instanceof Error ? err.message : t.dashboard.loadFailed);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -94,18 +97,18 @@ export default function DashboardPage() {
   }, [load]);
 
   const pieData = (data?.categories ?? []).map((c) => ({
-    name: categoryLabel(c.category),
+    name: categoryLabel(c.category, t.category),
     value: c.count,
   }));
 
   return (
     <div>
       <PageHeader
-        title="态势总览"
-        description="引擎运行状态、攻击趋势与最新安全事件 · 每 30 秒自动刷新"
+        title={t.dashboard.title}
+        description={t.dashboard.description}
       >
         <div className="flex items-center gap-2 rounded-md border border-border bg-card px-3 py-1.5">
-          <StatusDot on label="拦截引擎运行中" />
+          <StatusDot on label={t.dashboard.engineRunning} />
         </div>
       </PageHeader>
 
@@ -119,30 +122,30 @@ export default function DashboardPage() {
       <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
         <MetricCard
           icon={<ShieldAlert className="h-4 w-4 text-[#fb4d6d]" />}
-          label="24H 拦截"
+          label={t.dashboard.metricBlocked24h}
           value={data ? formatNumber(data.totals.blocked_24h) : null}
-          sub={`检测告警 ${data ? formatNumber(data.totals.detected_24h) : "-"}`}
+          sub={`${t.dashboard.subDetectedPrefix}${data ? formatNumber(data.totals.detected_24h) : "-"}`}
           accent="#fb4d6d"
         />
         <MetricCard
           icon={<ShieldCheck className="h-4 w-4 text-phosphor" />}
-          label="24H 放行请求"
+          label={t.dashboard.metricPassed24h}
           value={data ? formatNumber(data.totals.passed_24h) : null}
-          sub="经引擎检测通过"
+          sub={t.dashboard.subPassed}
           accent="#2dd4bf"
         />
         <MetricCard
           icon={<Globe className="h-4 w-4 text-[#60a5fa]" />}
-          label="接入应用"
+          label={t.dashboard.metricApps}
           value={data ? `${data.totals.enabled_apps} / ${data.totals.apps}` : null}
-          sub="启用 / 总数"
+          sub={t.dashboard.subRatio}
           accent="#60a5fa"
         />
         <MetricCard
           icon={<ListFilter className="h-4 w-4 text-[#fbbf24]" />}
-          label="启用规则"
+          label={t.dashboard.metricRules}
           value={data ? `${data.totals.enabled_rules} / ${data.totals.rules}` : null}
-          sub="启用 / 总数"
+          sub={t.dashboard.subRatio}
           accent="#fbbf24"
         />
       </div>
@@ -153,7 +156,7 @@ export default function DashboardPage() {
           <CardHeader className="pb-2">
             <CardTitle className="flex items-center gap-2 text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
               <Radar className="h-3.5 w-3.5 text-phosphor" />
-              7 日流量与拦截趋势
+              {t.dashboard.trendTitle}
             </CardTitle>
           </CardHeader>
           <CardContent className="h-64">
@@ -190,7 +193,7 @@ export default function DashboardPage() {
                   <Area
                     type="monotone"
                     dataKey="passed"
-                    name="放行"
+                    name={t.dashboard.legendPassed}
                     stroke="#2dd4bf"
                     strokeWidth={1.5}
                     fill="url(#gPassed)"
@@ -198,7 +201,7 @@ export default function DashboardPage() {
                   <Area
                     type="monotone"
                     dataKey="blocked"
-                    name="拦截"
+                    name={t.dashboard.legendBlocked}
                     stroke="#fb4d6d"
                     strokeWidth={1.5}
                     fill="url(#gBlocked)"
@@ -206,7 +209,7 @@ export default function DashboardPage() {
                   <Area
                     type="monotone"
                     dataKey="detected"
-                    name="检测"
+                    name={t.dashboard.legendDetected}
                     stroke="#fbbf24"
                     strokeWidth={1.2}
                     fill="transparent"
@@ -222,14 +225,14 @@ export default function DashboardPage() {
         <Card className="border-border bg-card">
           <CardHeader className="pb-0">
             <CardTitle className="text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
-              攻击类型分布
+              {t.dashboard.pieTitle}
             </CardTitle>
           </CardHeader>
           <CardContent className="h-64">
             {!data ? (
               <Skeleton className="h-full w-full bg-muted/40" />
             ) : pieData.length === 0 ? (
-              <EmptyHint text="暂无攻击事件" />
+              <EmptyHint text={t.dashboard.emptyPie} />
             ) : (
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
@@ -264,14 +267,14 @@ export default function DashboardPage() {
         <Card className="border-border bg-card">
           <CardHeader className="pb-2">
             <CardTitle className="text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
-              TOP 攻击来源 IP
+              {t.dashboard.topIpTitle}
             </CardTitle>
           </CardHeader>
           <CardContent>
             {!data ? (
               <Skeleton className="h-40 w-full bg-muted/40" />
             ) : data.top_ips.length === 0 ? (
-              <EmptyHint text="暂无攻击来源" />
+              <EmptyHint text={t.dashboard.emptyTopIp} />
             ) : (
               <div className="space-y-2">
                 {data.top_ips.map((item, i) => {
@@ -306,13 +309,13 @@ export default function DashboardPage() {
           <CardHeader className="pb-2">
             <div className="flex items-center justify-between">
               <CardTitle className="text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
-                最新安全事件
+                {t.dashboard.recentTitle}
               </CardTitle>
               <Link
                 href="/logs"
                 className="flex items-center gap-1 text-[12px] text-phosphor hover:underline"
               >
-                查看全部 <ArrowRight className="h-3 w-3" />
+                {t.dashboard.viewAll} <ArrowRight className="h-3 w-3" />
               </Link>
             </div>
           </CardHeader>
@@ -322,18 +325,18 @@ export default function DashboardPage() {
                 <Skeleton className="h-40 w-full bg-muted/40" />
               </div>
             ) : data.recent_events.length === 0 ? (
-              <EmptyHint text="暂无安全事件，可通过「应用接入」页的 WAF 网关地址发起测试请求验证拦截" />
+              <EmptyHint text={t.dashboard.emptyEvents} />
             ) : (
               <div className="overflow-x-auto">
               <table className="w-full min-w-[640px] text-left">
                 <thead>
                   <tr className="border-y border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
-                    <th className="px-6 py-2 font-medium">时间</th>
-                    <th className="py-2 font-medium">动作</th>
-                    <th className="py-2 font-medium">来源 IP</th>
-                    <th className="py-2 font-medium">请求</th>
-                    <th className="py-2 font-medium">命中规则</th>
-                    <th className="py-2 font-medium">级别</th>
+                    <th className="px-6 py-2 font-medium">{t.dashboard.tableTime}</th>
+                    <th className="py-2 font-medium">{t.dashboard.tableAction}</th>
+                    <th className="py-2 font-medium">{t.dashboard.tableIp}</th>
+                    <th className="py-2 font-medium">{t.dashboard.tableRequest}</th>
+                    <th className="py-2 font-medium">{t.dashboard.tableRule}</th>
+                    <th className="py-2 font-medium">{t.dashboard.tableSeverity}</th>
                   </tr>
                 </thead>
                 <tbody>

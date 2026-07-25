@@ -49,6 +49,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/lib/i18n";
 
 interface RuleSet {
   id: string;
@@ -83,12 +84,21 @@ interface ApiJson<T> {
 }
 
 const CATEGORIES = ["sqli", "xss", "lfi", "rce", "rfi", "scanner", "protocol", "encoding", "custom"];
-const SOURCE_LABEL: Record<string, string> = { builtin: "内置", custom: "自定义", ai: "AI 生成" };
-const STATUS_LABEL: Record<string, string> = { active: "已激活", draft: "草稿", archived: "已归档" };
 
 const RULE_PLACEHOLDER = `SecRule ARGS "@rx (?i)<\\\\s*script" "id:9002001,phase:2,deny,status:403,msg:'XSS: script tag',severity:'CRITICAL',tag:'xss'"`;
 
 export default function RulesPage() {
+  const { t, fmt } = useI18n();
+  const SOURCE_LABEL: Record<string, string> = {
+    builtin: t.rules.sourceBuiltin,
+    custom: t.rules.sourceCustom,
+    ai: t.rules.sourceAi,
+  };
+  const STATUS_LABEL: Record<string, string> = {
+    active: t.rules.statusActive,
+    draft: t.rules.statusDraft,
+    archived: t.rules.statusArchived,
+  };
   const [sets, setSets] = useState<RuleSet[] | null>(null);
   const [activeSetId, setActiveSetId] = useState<string | null>(null);
   const [rules, setRules] = useState<Rule[] | null>(null);
@@ -119,8 +129,9 @@ export default function RulesPage() {
         return def?.id ?? null;
       });
     } else {
-      toast.error(json.error ?? "加载规则集失败");
+      toast.error(json.error ?? t.rules.loadSetsFailed);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const loadRules = useCallback(async () => {
@@ -137,8 +148,9 @@ export default function RulesPage() {
       setRules(json.data.items);
       setTotal(json.data.total);
     } else {
-      toast.error(json.error ?? "加载规则失败");
+      toast.error(json.error ?? t.rules.loadRulesFailed);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSetId, filter]);
 
   useEffect(() => {
@@ -161,13 +173,13 @@ export default function RulesPage() {
       loadRules();
       loadSets();
     } else {
-      toast.error(json.error ?? "操作失败");
+      toast.error(json.error ?? t.rules.opFailed);
     }
   }
 
   async function saveRule() {
     if (!secRuleText.trim()) {
-      toast.error("SecRule 内容不能为空");
+      toast.error(t.rules.contentRequired);
       return;
     }
     setSaving(true);
@@ -183,13 +195,13 @@ export default function RulesPage() {
         ),
       });
       const json = (await res.json()) as ApiJson<unknown>;
-      if (!json.success) throw new Error(json.error ?? "保存失败");
-      toast.success(editing ? "规则已更新" : "规则已创建");
+      if (!json.success) throw new Error(json.error ?? t.rules.saveFailed);
+      toast.success(editing ? t.rules.updated : t.rules.created);
       setRuleDialog({ open: false, editing: null });
       loadRules();
       loadSets();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "保存失败");
+      toast.error(err instanceof Error ? err.message : t.rules.saveFailed);
     } finally {
       setSaving(false);
     }
@@ -200,12 +212,12 @@ export default function RulesPage() {
     const res = await fetch(`/api/rules/${deleting.id}`, { method: "DELETE" });
     const json = (await res.json()) as ApiJson<unknown>;
     if (json.success) {
-      toast.success("规则已删除");
+      toast.success(t.rules.deleted);
       setDeleting(null);
       loadRules();
       loadSets();
     } else {
-      toast.error(json.error ?? "删除失败");
+      toast.error(json.error ?? t.rules.deleteFailed);
     }
   }
 
@@ -217,10 +229,10 @@ export default function RulesPage() {
     });
     const json = (await res.json()) as ApiJson<unknown>;
     if (json.success) {
-      toast.success(status === "active" ? "规则集已激活" : "规则集已归档");
+      toast.success(status === "active" ? t.rules.activated : t.rules.archivedToast);
       loadSets();
     } else {
-      toast.error(json.error ?? "操作失败");
+      toast.error(json.error ?? t.rules.opFailed);
     }
   }
 
@@ -232,10 +244,10 @@ export default function RulesPage() {
     });
     const json = (await res.json()) as ApiJson<unknown>;
     if (json.success) {
-      toast.success(`「${set.name} v${set.version}」已设为默认`);
+      toast.success(fmt(t.rules.defaultSet, { name: `${set.name} v${set.version}` }));
       loadSets();
     } else {
-      toast.error(json.error ?? "操作失败");
+      toast.error(json.error ?? t.rules.opFailed);
     }
   }
 
@@ -248,20 +260,20 @@ export default function RulesPage() {
     });
     const json = (await res.json()) as ApiJson<{ version: string }>;
     if (json.success && json.data) {
-      toast.success(`已克隆为新版本 v${json.data.version}（草稿态）`);
+      toast.success(fmt(t.rules.clonedToast, { version: json.data.version }));
       setCloneOpen(false);
       setCloneVersion("");
       loadSets();
     } else {
-      toast.error(json.error ?? "克隆失败");
+      toast.error(json.error ?? t.rules.cloneFailed);
     }
   }
 
   return (
     <div>
       <PageHeader
-        title="规则管理"
-        description="ModSecurity SecRule 维护、启停、版本化管理与 AI 辅助生成"
+        title={t.rules.title}
+        description={t.rules.description}
       >
         <Button
           variant="outline"
@@ -270,7 +282,7 @@ export default function RulesPage() {
           className="border-border bg-transparent text-muted-foreground hover:text-foreground"
         >
           <FlaskConical className="mr-1 h-3.5 w-3.5" />
-          规则调试
+          {t.rules.sandbox}
         </Button>
         <Button
           variant="outline"
@@ -279,7 +291,7 @@ export default function RulesPage() {
           className="border-phosphor/40 bg-phosphor/10 text-phosphor hover:bg-phosphor/20"
         >
           <Sparkles className="mr-1 h-3.5 w-3.5" />
-          AI 生成规则
+          {t.rules.aiGenerate}
         </Button>
         <Button
           size="sm"
@@ -290,7 +302,7 @@ export default function RulesPage() {
           className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
         >
           <Plus className="mr-1 h-3.5 w-3.5" />
-          新建规则
+          {t.rules.create}
         </Button>
       </PageHeader>
 
@@ -299,7 +311,7 @@ export default function RulesPage() {
         <Card className="h-fit border-border bg-card xl:col-span-1">
           <CardHeader className="pb-2">
             <CardTitle className="text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
-              规则集版本
+              {t.rules.ruleSetsTitle}
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-2 px-3 pb-3">
@@ -356,12 +368,12 @@ export default function RulesPage() {
                         variant="outline"
                         className="border-[#60a5fa]/40 bg-[#60a5fa]/10 font-mono text-[9.5px] uppercase text-[#60a5fa]"
                       >
-                        默认
+                        {t.common.default}
                       </Badge>
                     )}
                   </div>
                   <div className="mt-1 font-mono text-[10.5px] text-muted-foreground">
-                    {s.enabled_rule_count}/{s.rule_count} 条启用
+                    {fmt(t.rules.enabledCount, { enabled: s.enabled_rule_count, total: s.rule_count })}
                   </div>
                 </button>
               ))
@@ -374,7 +386,9 @@ export default function RulesPage() {
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <CardTitle className="text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
-                {activeSet ? `${activeSet.name} v${activeSet.version} · ${total} 条规则` : "规则列表"}
+                {activeSet
+                  ? `${activeSet.name} v${activeSet.version} · ${fmt(t.rules.ruleCount, { total })}`
+                  : t.rules.listTitle}
               </CardTitle>
               {activeSet && (
                 <div className="flex items-center gap-1.5">
@@ -385,7 +399,7 @@ export default function RulesPage() {
                       className="h-7 border-phosphor/40 bg-transparent text-[11.5px] text-phosphor hover:bg-phosphor/10"
                       onClick={() => setSetStatus(activeSet, "active")}
                     >
-                      激活此版本
+                      {t.rules.activateVersion}
                     </Button>
                   )}
                   {activeSet.status === "active" && !activeSet.is_default && (
@@ -395,7 +409,7 @@ export default function RulesPage() {
                       className="h-7 border-border bg-transparent text-[11.5px] text-muted-foreground hover:text-foreground"
                       onClick={() => makeDefault(activeSet)}
                     >
-                      设为默认
+                      {t.rules.makeDefault}
                     </Button>
                   )}
                   {activeSet.status === "active" && (
@@ -405,7 +419,7 @@ export default function RulesPage() {
                       className="h-7 border-border bg-transparent text-[11.5px] text-muted-foreground hover:text-foreground"
                       onClick={() => setSetStatus(activeSet, "archived")}
                     >
-                      归档
+                      {t.rules.archive}
                     </Button>
                   )}
                   <Button
@@ -415,7 +429,7 @@ export default function RulesPage() {
                     onClick={() => setCloneOpen(true)}
                   >
                     <GitBranch className="mr-1 h-3 w-3" />
-                    克隆新版本
+                    {t.rules.cloneVersion}
                   </Button>
                 </div>
               )}
@@ -427,7 +441,7 @@ export default function RulesPage() {
                 <Input
                   value={filter.q}
                   onChange={(e) => setFilter({ ...filter, q: e.target.value })}
-                  placeholder="搜索规则名称"
+                  placeholder={t.rules.searchPlaceholder}
                   className="h-8 w-48 border-input bg-raised pl-8 text-[12.5px]"
                 />
               </div>
@@ -436,13 +450,13 @@ export default function RulesPage() {
                 onValueChange={(v) => setFilter({ ...filter, category: v === "__all__" ? "" : v })}
               >
                 <SelectTrigger className="h-8 w-36 border-input bg-raised text-[12.5px]">
-                  <SelectValue placeholder="全部分类" />
+                  <SelectValue placeholder={t.rules.allCategories} />
                 </SelectTrigger>
                 <SelectContent className="border-border bg-popover">
-                  <SelectItem value="__all__">全部分类</SelectItem>
+                  <SelectItem value="__all__">{t.rules.allCategories}</SelectItem>
                   {CATEGORIES.map((c) => (
                     <SelectItem key={c} value={c}>
-                      {categoryLabel(c)}
+                      {categoryLabel(c, t.category)}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -452,10 +466,10 @@ export default function RulesPage() {
                 onValueChange={(v) => setFilter({ ...filter, severity: v === "__all__" ? "" : v })}
               >
                 <SelectTrigger className="h-8 w-32 border-input bg-raised text-[12.5px]">
-                  <SelectValue placeholder="全部级别" />
+                  <SelectValue placeholder={t.rules.allSeverities} />
                 </SelectTrigger>
                 <SelectContent className="border-border bg-popover">
-                  <SelectItem value="__all__">全部级别</SelectItem>
+                  <SelectItem value="__all__">{t.rules.allSeverities}</SelectItem>
                   <SelectItem value="critical">Critical</SelectItem>
                   <SelectItem value="high">High</SelectItem>
                   <SelectItem value="medium">Medium</SelectItem>
@@ -467,12 +481,12 @@ export default function RulesPage() {
                 onValueChange={(v) => setFilter({ ...filter, enabled: v === "__all__" ? "" : v })}
               >
                 <SelectTrigger className="h-8 w-28 border-input bg-raised text-[12.5px]">
-                  <SelectValue placeholder="全部状态" />
+                  <SelectValue placeholder={t.rules.allStatus} />
                 </SelectTrigger>
                 <SelectContent className="border-border bg-popover">
-                  <SelectItem value="__all__">全部状态</SelectItem>
-                  <SelectItem value="true">已启用</SelectItem>
-                  <SelectItem value="false">已停用</SelectItem>
+                  <SelectItem value="__all__">{t.rules.allStatus}</SelectItem>
+                  <SelectItem value="true">{t.common.enabled}</SelectItem>
+                  <SelectItem value="false">{t.common.disabled}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -484,20 +498,20 @@ export default function RulesPage() {
               </div>
             ) : rules.length === 0 ? (
               <div className="flex h-40 items-center justify-center text-[13px] text-muted-foreground">
-                该规则集下暂无匹配规则
+                {t.rules.empty}
               </div>
             ) : (
               <div className="overflow-x-auto">
               <table className="w-full min-w-[760px] text-left">
                 <thead>
                   <tr className="border-y border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
-                    <th className="px-5 py-2 font-medium">ID</th>
-                    <th className="py-2 font-medium">规则</th>
-                    <th className="py-2 font-medium">分类</th>
-                    <th className="py-2 font-medium">级别</th>
-                    <th className="py-2 font-medium">动作</th>
-                    <th className="py-2 font-medium">状态</th>
-                    <th className="py-2 pr-5 text-right font-medium">操作</th>
+                    <th className="px-5 py-2 font-medium">{t.rules.tableId}</th>
+                    <th className="py-2 font-medium">{t.rules.tableRule}</th>
+                    <th className="py-2 font-medium">{t.rules.tableCategory}</th>
+                    <th className="py-2 font-medium">{t.rules.tableSeverity}</th>
+                    <th className="py-2 font-medium">{t.rules.tableAction}</th>
+                    <th className="py-2 font-medium">{t.common.status}</th>
+                    <th className="py-2 pr-5 text-right font-medium">{t.common.actions}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -512,7 +526,7 @@ export default function RulesPage() {
                           {rule.variables} {rule.operator} {rule.pattern}
                         </div>
                       </td>
-                      <td className="py-2.5 text-[12px]">{categoryLabel(rule.category)}</td>
+                      <td className="py-2.5 text-[12px]">{categoryLabel(rule.category, t.category)}</td>
                       <td className="py-2.5">
                         <SeverityBadge value={rule.severity} />
                       </td>
@@ -523,11 +537,11 @@ export default function RulesPage() {
                             rule.action === "block" ? "text-[#fb4d6d]" : "text-[#fbbf24]"
                           )}
                         >
-                          {rule.action === "block" ? "拦截" : "记录"}
+                          {rule.action === "block" ? t.rules.actionBlock : t.rules.actionLog}
                         </span>
                       </td>
                       <td className="py-2.5">
-                        <StatusDot on={rule.enabled} label={rule.enabled ? "启用" : "停用"} />
+                        <StatusDot on={rule.enabled} label={rule.enabled ? t.common.enabled : t.common.disabled} />
                       </td>
                       <td className="py-2.5 pr-5">
                         <div className="flex items-center justify-end gap-1.5">
@@ -574,12 +588,14 @@ export default function RulesPage() {
         <DialogContent className="border-border bg-card sm:max-w-[640px]">
           <DialogHeader>
             <DialogTitle className="text-[15px]">
-              {ruleDialog.editing ? `编辑规则 #${ruleDialog.editing.rule_id}` : "新建 SecRule"}
+              {ruleDialog.editing
+                ? fmt(t.rules.dialogEdit, { id: ruleDialog.editing.rule_id })
+                : t.rules.dialogCreate}
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-2">
             <Label className="text-[12px] text-muted-foreground">
-              SecRule 定义（保存前将经过引擎语法校验）
+              {t.rules.secRuleLabel}
             </Label>
             <Textarea
               value={secRuleText}
@@ -589,9 +605,7 @@ export default function RulesPage() {
               className="border-input bg-raised font-mono text-[12px] leading-relaxed"
             />
             <p className="text-[11px] leading-relaxed text-muted-foreground">
-              支持变量 ARGS / REQUEST_URI / REQUEST_HEADERS:Name / REQUEST_BODY / REMOTE_ADDR
-              等；操作符 @rx、@pm、@contains、@detectSQLi、@detectXSS 等；动作 id、phase、deny /
-              pass、msg、severity、tag、t:lowercase、t:urlDecode 等。
+              {t.rules.secRuleHint}
             </p>
           </div>
           <DialogFooter>
@@ -600,7 +614,7 @@ export default function RulesPage() {
               size="sm"
               onClick={() => setRuleDialog({ open: false, editing: null })}
             >
-              取消
+              {t.common.cancel}
             </Button>
             <Button
               size="sm"
@@ -608,7 +622,7 @@ export default function RulesPage() {
               disabled={saving}
               className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
             >
-              {saving ? "校验保存中…" : "校验并保存"}
+              {saving ? t.rules.saving : t.rules.validateAndSave}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -619,19 +633,19 @@ export default function RulesPage() {
         <AlertDialogContent className="border-border bg-card">
           <AlertDialogHeader>
             <AlertDialogTitle className="text-[15px]">
-              删除规则 #{deleting?.rule_id}？
+              {fmt(t.rules.deleteTitle, { id: deleting?.rule_id ?? "" })}
             </AlertDialogTitle>
             <AlertDialogDescription className="text-[12.5px] text-muted-foreground">
-              「{deleting?.name}」将被永久删除，删除后引擎立即不再对该请求特征拦截。
+              {fmt(t.rules.deleteDescription, { name: deleting?.name ?? "" })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="border-border bg-transparent">取消</AlertDialogCancel>
+            <AlertDialogCancel className="border-border bg-transparent">{t.common.cancel}</AlertDialogCancel>
             <AlertDialogAction
               onClick={removeRule}
               className="bg-destructive text-white hover:bg-destructive/85"
             >
-              确认删除
+              {t.common.confirmDelete}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -641,32 +655,35 @@ export default function RulesPage() {
       <Dialog open={cloneOpen} onOpenChange={setCloneOpen}>
         <DialogContent className="border-border bg-card sm:max-w-[420px]">
           <DialogHeader>
-            <DialogTitle className="text-[15px]">克隆规则集为新版本</DialogTitle>
+            <DialogTitle className="text-[15px]">{t.rules.cloneTitle}</DialogTitle>
           </DialogHeader>
           <div className="space-y-2">
             <Label className="text-[12px] text-muted-foreground">
-              新版本号（留空自动递增修订号）
+              {t.rules.cloneVersionLabel}
             </Label>
             <Input
               value={cloneVersion}
               onChange={(e) => setCloneVersion(e.target.value)}
-              placeholder={`例如 ${activeSet?.version ?? "1.0.0"} → 1.1.0`}
+              placeholder={fmt(t.rules.cloneVersionPlaceholder, { version: activeSet?.version ?? "1.0.0" })}
               className="border-input bg-raised font-mono text-[13px]"
             />
             <p className="text-[11px] text-muted-foreground">
-              将复制「{activeSet?.name} v{activeSet?.version}」全部 {activeSet?.rule_count} 条规则，新版本以草稿态创建。
+              {fmt(t.rules.cloneDescription, {
+                name: `${activeSet?.name ?? ""} v${activeSet?.version ?? ""}`,
+                count: activeSet?.rule_count ?? 0,
+              })}
             </p>
           </div>
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => setCloneOpen(false)}>
-              取消
+              {t.common.cancel}
             </Button>
             <Button
               size="sm"
               onClick={cloneSet}
               className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
             >
-              确认克隆
+              {t.rules.cloneConfirm}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -706,6 +723,7 @@ function AiGenerateDialog({
   ruleSetId: string | null;
   onSaved: () => void;
 }) {
+  const { t } = useI18n();
   const [description, setDescription] = useState("");
   const [intel, setIntel] = useState("");
   const [generating, setGenerating] = useState(false);
@@ -714,7 +732,7 @@ function AiGenerateDialog({
 
   async function generate() {
     if (!description.trim()) {
-      toast.error("请描述需要防护的威胁场景");
+      toast.error(t.rules.aiDescRequired);
       return;
     }
     setGenerating(true);
@@ -727,13 +745,13 @@ function AiGenerateDialog({
         body: JSON.stringify({ description, threat_intel: intel || undefined, count: 3 }),
       });
       const json = (await res.json()) as ApiJson<{ candidates: Candidate[] }>;
-      if (!json.success || !json.data) throw new Error(json.error ?? "生成失败");
+      if (!json.success || !json.data) throw new Error(json.error ?? t.rules.aiFailed);
       setCandidates(json.data.candidates);
       if (json.data.candidates.every((c) => !c.valid)) {
-        toast.warning("生成的规则未通过语法校验，可调整后重试");
+        toast.warning(t.rules.aiAllInvalid);
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "生成失败");
+      toast.error(err instanceof Error ? err.message : t.rules.aiFailed);
     } finally {
       setGenerating(false);
     }
@@ -741,7 +759,7 @@ function AiGenerateDialog({
 
   async function adopt(c: Candidate, idx: number) {
     if (!ruleSetId) {
-      toast.error("请先选择一个规则集");
+      toast.error(t.rules.aiSelectSet);
       return;
     }
     const res = await fetch("/api/rules", {
@@ -751,11 +769,11 @@ function AiGenerateDialog({
     });
     const json = (await res.json()) as ApiJson<unknown>;
     if (json.success) {
-      toast.success("已采纳并入库（默认停用，确认后请手动启用）");
+      toast.success(t.rules.aiAdopted);
       setSavedIdx(new Set(savedIdx).add(idx));
       onSaved();
     } else {
-      toast.error(json.error ?? "入库失败");
+      toast.error(json.error ?? t.rules.aiAdoptFailed);
     }
   }
 
@@ -765,28 +783,28 @@ function AiGenerateDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-[15px]">
             <Sparkles className="h-4 w-4 text-phosphor" />
-            AI 规则生成
+            {t.rules.aiTitle}
           </DialogTitle>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-1.5">
-            <Label className="text-[12px] text-muted-foreground">威胁场景描述</Label>
+            <Label className="text-[12px] text-muted-foreground">{t.rules.aiSceneLabel}</Label>
             <Textarea
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="例如：拦截针对登录接口的 SQL 注入，特别是时间盲注 sleep() 和 benchmark()；或：封禁包含 log4j jndi 载荷的请求头"
+              placeholder={t.rules.aiScenePlaceholder}
               rows={3}
               className="border-input bg-raised text-[13px]"
             />
           </div>
           <div className="space-y-1.5">
             <Label className="text-[12px] text-muted-foreground">
-              威胁情报 / 攻击样本（可选，粘贴 Payload 或 IOC）
+              {t.rules.aiIntelLabel}
             </Label>
             <Textarea
               value={intel}
               onChange={(e) => setIntel(e.target.value)}
-              placeholder="例如：GET /search?q=1%27%20AND%20SLEEP(5)--%20  UA: sqlmap/1.7"
+              placeholder={t.rules.aiIntelPlaceholder}
               rows={2}
               className="border-input bg-raised font-mono text-[12px]"
             />
@@ -798,7 +816,7 @@ function AiGenerateDialog({
             className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
           >
             <Sparkles className="mr-1 h-3.5 w-3.5" />
-            {generating ? "AI 生成中…" : "生成候选规则"}
+            {generating ? t.rules.aiGenerating : t.rules.aiGenerateBtn}
           </Button>
 
           {candidates.length > 0 && (
@@ -815,11 +833,11 @@ function AiGenerateDialog({
                     <span className="flex items-center gap-1.5 text-[12px]">
                       {c.valid ? (
                         <span className="flex items-center gap-1 text-phosphor">
-                          <CheckCircle2 className="h-3.5 w-3.5" /> 语法校验通过
+                          <CheckCircle2 className="h-3.5 w-3.5" /> {t.rules.aiValid}
                         </span>
                       ) : (
                         <span className="flex items-center gap-1 text-destructive">
-                          <XCircle className="h-3.5 w-3.5" /> {c.error ?? "校验失败"}
+                          <XCircle className="h-3.5 w-3.5" /> {c.error ?? t.rules.aiInvalid}
                         </span>
                       )}
                     </span>
@@ -830,7 +848,7 @@ function AiGenerateDialog({
                       onClick={() => adopt(c, idx)}
                       className="h-7 border-phosphor/40 bg-transparent text-[11.5px] text-phosphor hover:bg-phosphor/10"
                     >
-                      {savedIdx.has(idx) ? "已采纳" : "采纳入库"}
+                      {savedIdx.has(idx) ? t.rules.aiAdoptedBtn : t.rules.aiAdoptBtn}
                     </Button>
                   </div>
                   <pre className="overflow-x-auto rounded border border-border bg-[#090e15] p-2.5 font-mono text-[11.5px] leading-relaxed text-foreground">
@@ -860,6 +878,7 @@ function RuleTestDialog({
   open: boolean;
   onOpenChange: (v: boolean) => void;
 }) {
+  const { t } = useI18n();
   const [secRule, setSecRule] = useState(
     `SecRule ARGS "@detectSQLi" "id:9001005,phase:2,deny,status:403,msg:'SQLi heuristic',severity:'CRITICAL',tag:'sqli'"`
   );
@@ -908,10 +927,10 @@ function RuleTestDialog({
           action: string;
         }>;
       }>;
-      if (!json.success || !json.data) throw new Error(json.error ?? "调试失败");
+      if (!json.success || !json.data) throw new Error(json.error ?? t.rules.sandboxFailed);
       setResult(json.data);
     } catch (err) {
-      setTestError(err instanceof Error ? err.message : "调试失败");
+      setTestError(err instanceof Error ? err.message : t.rules.sandboxFailed);
     } finally {
       setTesting(false);
     }
@@ -923,12 +942,12 @@ function RuleTestDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-[15px]">
             <FlaskConical className="h-4 w-4 text-phosphor" />
-            规则调试沙箱
+            {t.rules.sandboxTitle}
           </DialogTitle>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-1.5">
-            <Label className="text-[12px] text-muted-foreground">SecRule（可多条）</Label>
+            <Label className="text-[12px] text-muted-foreground">{t.rules.sandboxSecRuleLabel}</Label>
             <Textarea
               value={secRule}
               onChange={(e) => setSecRule(e.target.value)}
@@ -938,7 +957,7 @@ function RuleTestDialog({
           </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-6">
             <div className="space-y-1.5 sm:col-span-1">
-              <Label className="text-[12px] text-muted-foreground">方法</Label>
+              <Label className="text-[12px] text-muted-foreground">{t.rules.sandboxMethod}</Label>
               <Select value={method} onValueChange={setMethod}>
                 <SelectTrigger className="border-input bg-raised font-mono text-[12px]">
                   <SelectValue />
@@ -953,7 +972,7 @@ function RuleTestDialog({
               </Select>
             </div>
             <div className="space-y-1.5 sm:col-span-3">
-              <Label className="text-[12px] text-muted-foreground">请求 URI</Label>
+              <Label className="text-[12px] text-muted-foreground">{t.rules.sandboxUri}</Label>
               <Input
                 value={uri}
                 onChange={(e) => setUri(e.target.value)}
@@ -971,7 +990,7 @@ function RuleTestDialog({
           </div>
           {(method === "POST" || method === "PUT") && (
             <div className="space-y-1.5">
-              <Label className="text-[12px] text-muted-foreground">请求体</Label>
+              <Label className="text-[12px] text-muted-foreground">{t.rules.sandboxBody}</Label>
               <Textarea
                 value={bodyText}
                 onChange={(e) => setBodyText(e.target.value)}
@@ -987,7 +1006,7 @@ function RuleTestDialog({
             size="sm"
             className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
           >
-            {testing ? "评估中…" : "执行评估"}
+            {testing ? t.rules.sandboxRunning : t.rules.sandboxRun}
           </Button>
 
           {testError && (
@@ -1006,11 +1025,11 @@ function RuleTestDialog({
             >
               <div className="mb-2 text-[13px] font-medium">
                 {result.blocked ? (
-                  <span className="text-destructive">判定：拦截（403）</span>
+                  <span className="text-destructive">{t.rules.sandboxBlocked}</span>
                 ) : result.matches.length > 0 ? (
-                  <span className="text-[#fbbf24]">判定：命中但仅记录</span>
+                  <span className="text-[#fbbf24]">{t.rules.sandboxLogged}</span>
                 ) : (
-                  <span className="text-phosphor">判定：放行（未命中）</span>
+                  <span className="text-phosphor">{t.rules.sandboxPassed}</span>
                 )}
               </div>
               {result.matches.length > 0 && (

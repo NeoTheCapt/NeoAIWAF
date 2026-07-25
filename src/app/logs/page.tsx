@@ -26,6 +26,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatTime } from "@/lib/format";
 import { downloadFile } from "@/lib/download";
+import { useI18n } from "@/lib/i18n";
 
 interface LogItem {
   id: string;
@@ -62,13 +63,19 @@ interface ApiJson<T> {
 
 const CATEGORIES = ["sqli", "xss", "lfi", "rce", "rfi", "scanner", "protocol", "encoding", "custom"];
 
-const VERDICT_META: Record<string, { label: string; cls: string }> = {
-  false_positive: { label: "误报", cls: "border-warning/40 bg-warning/10 text-warning" },
-  missed: { label: "漏报", cls: "border-info/40 bg-info/10 text-info" },
-  confirmed: { label: "确认攻击", cls: "border-danger/40 bg-danger/10 text-danger" },
+const VERDICT_CLS: Record<string, string> = {
+  false_positive: "border-warning/40 bg-warning/10 text-warning",
+  missed: "border-info/40 bg-info/10 text-info",
+  confirmed: "border-danger/40 bg-danger/10 text-danger",
 };
 
 function LogsPageInner() {
+  const { t, fmt } = useI18n();
+  const VERDICT_LABEL: Record<string, string> = {
+    false_positive: t.verdict.false_positive,
+    missed: t.verdict.missed,
+    confirmed: t.verdict.confirmed,
+  };
   const searchParams = useSearchParams();
   const router = useRouter();
   const [items, setItems] = useState<LogItem[] | null>(null);
@@ -100,7 +107,7 @@ function LogsPageInner() {
       setItems(json.data.items);
       setTotal(json.data.total);
     } else {
-      toast.error(json.error ?? "加载日志失败");
+      toast.error(json.error ?? t.logs.loadFailed);
     }
   }, [page, filters]);
 
@@ -126,7 +133,7 @@ function LogsPageInner() {
     }
     const url = `/api/logs/export?${sp.toString()}`;
     downloadFile(url, `waf-logs-${new Date().toISOString().slice(0, 10)}.csv`).catch(() =>
-      toast.error("导出失败")
+      toast.error(t.logs.exportFailed)
     );
   }
 
@@ -145,9 +152,9 @@ function LogsPageInner() {
       const updated = { ...detail, verdict: json.data?.verdict ?? null };
       setDetail(updated);
       setItems((prev) => prev?.map((l) => (l.id === detail.id ? updated : l)) ?? prev);
-      toast.success(next ? `已标记为${VERDICT_META[next].label}` : "已清除标记");
+      toast.success(next ? fmt(t.logs.markedToast, { label: VERDICT_LABEL[next] }) : t.logs.clearedToast);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "标记失败");
+      toast.error(err instanceof Error ? err.message : t.logs.markFailed);
     } finally {
       setMarking(false);
     }
@@ -171,8 +178,8 @@ function LogsPageInner() {
   return (
     <div>
       <PageHeader
-        title="日志中心"
-        description="拦截事件、检测告警与全量访问日志，支持多维过滤与 CSV 导出"
+        title={t.logs.title}
+        description={t.logs.description}
       >
         <Button
           variant="outline"
@@ -181,7 +188,7 @@ function LogsPageInner() {
           className="border-border bg-transparent text-muted-foreground hover:text-foreground"
         >
           <Download className="mr-1 h-3.5 w-3.5" />
-          导出 CSV
+          {t.logs.exportCsv}
         </Button>
       </PageHeader>
 
@@ -196,7 +203,7 @@ function LogsPageInner() {
                 setPage(1);
                 setFilters({ ...filters, q: e.target.value });
               }}
-              placeholder="搜索 URI"
+              placeholder={t.logs.searchPlaceholder}
               className="h-8 w-full border-input bg-raised pl-8 text-[12.5px] sm:w-52"
             />
           </div>
@@ -208,13 +215,13 @@ function LogsPageInner() {
             }}
           >
             <SelectTrigger className="h-8 w-32 border-input bg-raised text-[12.5px]">
-              <SelectValue placeholder="全部动作" />
+              <SelectValue placeholder={t.logs.allActions} />
             </SelectTrigger>
             <SelectContent className="border-border bg-popover">
-              <SelectItem value="__all__">全部动作</SelectItem>
-              <SelectItem value="blocked">已拦截</SelectItem>
-              <SelectItem value="detected">仅检测</SelectItem>
-              <SelectItem value="passed">已放行</SelectItem>
+              <SelectItem value="__all__">{t.logs.allActions}</SelectItem>
+              <SelectItem value="blocked">{t.logs.actionBlocked}</SelectItem>
+              <SelectItem value="detected">{t.logs.actionDetected}</SelectItem>
+              <SelectItem value="passed">{t.logs.actionPassed}</SelectItem>
             </SelectContent>
           </Select>
           <Select
@@ -225,13 +232,13 @@ function LogsPageInner() {
             }}
           >
             <SelectTrigger className="h-8 w-36 border-input bg-raised text-[12.5px]">
-              <SelectValue placeholder="全部分类" />
+              <SelectValue placeholder={t.logs.allCategories} />
             </SelectTrigger>
             <SelectContent className="border-border bg-popover">
-              <SelectItem value="__all__">全部分类</SelectItem>
+              <SelectItem value="__all__">{t.logs.allCategories}</SelectItem>
               {CATEGORIES.map((c) => (
                 <SelectItem key={c} value={c}>
-                  {categoryLabel(c)}
+                  {categoryLabel(c, t.category)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -244,10 +251,10 @@ function LogsPageInner() {
             }}
           >
             <SelectTrigger className="h-8 w-32 border-input bg-raised text-[12.5px]">
-              <SelectValue placeholder="全部级别" />
+              <SelectValue placeholder={t.logs.allSeverities} />
             </SelectTrigger>
             <SelectContent className="border-border bg-popover">
-              <SelectItem value="__all__">全部级别</SelectItem>
+              <SelectItem value="__all__">{t.logs.allSeverities}</SelectItem>
               <SelectItem value="critical">Critical</SelectItem>
               <SelectItem value="high">High</SelectItem>
               <SelectItem value="medium">Medium</SelectItem>
@@ -262,10 +269,10 @@ function LogsPageInner() {
             }}
           >
             <SelectTrigger className="h-8 w-36 border-input bg-raised text-[12.5px]">
-              <SelectValue placeholder="全部应用" />
+              <SelectValue placeholder={t.logs.allApps} />
             </SelectTrigger>
             <SelectContent className="border-border bg-popover">
-              <SelectItem value="__all__">全部应用</SelectItem>
+              <SelectItem value="__all__">{t.logs.allApps}</SelectItem>
               {apps.map((a) => (
                 <SelectItem key={a.id} value={a.id}>
                   {a.name}
@@ -279,7 +286,7 @@ function LogsPageInner() {
               setPage(1);
               setFilters({ ...filters, ip: e.target.value });
             }}
-            placeholder="来源 IP"
+            placeholder={t.logs.ipPlaceholder}
             className="h-8 w-36 border-input bg-raised font-mono text-[12.5px]"
           />
           <Select
@@ -290,14 +297,14 @@ function LogsPageInner() {
             }}
           >
             <SelectTrigger className="h-8 w-32 border-input bg-raised text-[12.5px]">
-              <SelectValue placeholder="全部研判" />
+              <SelectValue placeholder={t.logs.allVerdicts} />
             </SelectTrigger>
             <SelectContent className="border-border bg-popover">
-              <SelectItem value="__all__">全部研判</SelectItem>
-              <SelectItem value="unmarked">未研判</SelectItem>
-              <SelectItem value="false_positive">误报</SelectItem>
-              <SelectItem value="missed">漏报</SelectItem>
-              <SelectItem value="confirmed">确认攻击</SelectItem>
+              <SelectItem value="__all__">{t.logs.allVerdicts}</SelectItem>
+              <SelectItem value="unmarked">{t.logs.verdictUnmarked}</SelectItem>
+              <SelectItem value="false_positive">{t.verdict.false_positive}</SelectItem>
+              <SelectItem value="missed">{t.verdict.missed}</SelectItem>
+              <SelectItem value="confirmed">{t.verdict.confirmed}</SelectItem>
             </SelectContent>
           </Select>
         </CardContent>
@@ -312,7 +319,7 @@ function LogsPageInner() {
             </div>
           ) : items.length === 0 ? (
             <div className="flex h-40 items-center justify-center text-[13px] text-muted-foreground">
-              暂无日志记录
+              {t.logs.empty}
             </div>
           ) : (
             <>
@@ -320,15 +327,15 @@ function LogsPageInner() {
               <table className="w-full min-w-[860px] text-left">
                 <thead>
                   <tr className="border-b border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
-                    <th className="px-5 py-2.5 font-medium">时间</th>
-                    <th className="py-2.5 font-medium">动作</th>
-                    <th className="py-2.5 font-medium">级别</th>
-                    <th className="py-2.5 font-medium">来源 IP</th>
-                    <th className="py-2.5 font-medium">请求</th>
-                    <th className="py-2.5 font-medium">命中规则</th>
-                    <th className="py-2.5 font-medium">研判</th>
-                    <th className="py-2.5 font-medium">状态码</th>
-                    <th className="py-2.5 pr-5 font-medium">耗时</th>
+                    <th className="px-5 py-2.5 font-medium">{t.logs.tableTime}</th>
+                    <th className="py-2.5 font-medium">{t.logs.tableAction}</th>
+                    <th className="py-2.5 font-medium">{t.logs.tableSeverity}</th>
+                    <th className="py-2.5 font-medium">{t.logs.tableIp}</th>
+                    <th className="py-2.5 font-medium">{t.logs.tableRequest}</th>
+                    <th className="py-2.5 font-medium">{t.logs.tableRule}</th>
+                    <th className="py-2.5 font-medium">{t.logs.tableVerdict}</th>
+                    <th className="py-2.5 font-medium">{t.logs.tableStatusCode}</th>
+                    <th className="py-2.5 pr-5 font-medium">{t.logs.tableLatency}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -369,12 +376,12 @@ function LogsPageInner() {
                         )}
                       </td>
                       <td className="py-2.5">
-                        {log.verdict && VERDICT_META[log.verdict] ? (
+                        {log.verdict && VERDICT_CLS[log.verdict] ? (
                           <Badge
                             variant="outline"
-                            className={`rounded border px-1.5 py-0 font-mono text-[10px] uppercase ${VERDICT_META[log.verdict].cls}`}
+                            className={`rounded border px-1.5 py-0 font-mono text-[10px] uppercase ${VERDICT_CLS[log.verdict]}`}
                           >
-                            {VERDICT_META[log.verdict].label}
+                            {VERDICT_LABEL[log.verdict]}
                           </Badge>
                         ) : (
                           <span className="text-[12px] text-muted-foreground">-</span>
@@ -393,7 +400,7 @@ function LogsPageInner() {
               </div>
               <div className="flex items-center justify-between px-5 py-3">
                 <span className="font-mono text-[11.5px] text-muted-foreground">
-                  共 {total} 条 · 第 {page}/{totalPages} 页
+                  {fmt(t.logs.pagination, { total, page, totalPages })}
                 </span>
                 <div className="flex items-center gap-1.5">
                   <Button
@@ -425,7 +432,7 @@ function LogsPageInner() {
       <Sheet open={!!detail} onOpenChange={(v) => !v && setDetail(null)}>
         <SheetContent className="w-full overflow-y-auto border-l border-border bg-card sm:w-[520px] sm:max-w-[520px]">
           <SheetHeader>
-            <SheetTitle className="text-[15px]">请求详情</SheetTitle>
+            <SheetTitle className="text-[15px]">{t.logs.detailTitle}</SheetTitle>
           </SheetHeader>
           {detail && (
             <div className="space-y-4 px-4 pb-6">
@@ -434,24 +441,24 @@ function LogsPageInner() {
                 {detail.severity && <SeverityBadge value={detail.severity} />}
                 {detail.category && (
                   <span className="text-[12px] text-muted-foreground">
-                    {categoryLabel(detail.category)}
+                    {categoryLabel(detail.category, t.category)}
                   </span>
                 )}
               </div>
-              <DetailRow label="请求 ID" value={detail.request_id} mono />
-              <DetailRow label="时间" value={formatTime(detail.created_at)} mono />
-              <DetailRow label="来源 IP" value={detail.client_ip ?? "-"} mono />
-              <DetailRow label="请求" value={`${detail.method} ${detail.uri}`} mono />
-              <DetailRow label="User-Agent" value={detail.user_agent ?? "-"} mono />
+              <DetailRow label={t.logs.rowRequestId} value={detail.request_id} mono />
+              <DetailRow label={t.logs.rowTime} value={formatTime(detail.created_at)} mono />
+              <DetailRow label={t.logs.rowIp} value={detail.client_ip ?? "-"} mono />
+              <DetailRow label={t.logs.rowRequest} value={`${detail.method} ${detail.uri}`} mono />
+              <DetailRow label={t.logs.rowUa} value={detail.user_agent ?? "-"} mono />
               <DetailRow
-                label="上游响应"
+                label={t.logs.rowUpstream}
                 value={detail.status_code !== null ? `${detail.status_code} · ${detail.latency_ms}ms` : "-"}
                 mono
               />
               {detail.matched_rule_name && (
                 <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3">
                   <div className="mb-1 text-[11px] uppercase tracking-widest text-muted-foreground">
-                    命中规则
+                    {t.logs.matchedRuleTitle}
                   </div>
                   <div className="text-[13px] font-medium text-foreground">
                     #{detail.matched_rule_id} {detail.matched_rule_name}
@@ -468,17 +475,17 @@ function LogsPageInner() {
               <section className="rounded-md border border-border bg-raised p-4">
                 <div className="mb-3 flex items-center justify-between">
                   <h4 className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                    研判处置
+                    {t.logs.verdictTitle}
                   </h4>
-                  {detail.verdict && VERDICT_META[detail.verdict] ? (
+                  {detail.verdict && VERDICT_CLS[detail.verdict] ? (
                     <Badge
                       variant="outline"
-                      className={`rounded border px-1.5 py-0 font-mono text-[10px] uppercase ${VERDICT_META[detail.verdict].cls}`}
+                      className={`rounded border px-1.5 py-0 font-mono text-[10px] uppercase ${VERDICT_CLS[detail.verdict]}`}
                     >
-                      {VERDICT_META[detail.verdict].label}
+                      {VERDICT_LABEL[detail.verdict]}
                     </Badge>
                   ) : (
-                    <span className="text-[12px] text-muted-foreground">未研判</span>
+                    <span className="text-[12px] text-muted-foreground">{t.logs.verdictUnmarkedTag}</span>
                   )}
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -490,7 +497,7 @@ function LogsPageInner() {
                     className="h-7 border-warning/40 bg-transparent text-[12px] text-warning hover:bg-warning/10"
                   >
                     <ShieldX className="mr-1 h-3.5 w-3.5" />
-                    {detail.verdict === "false_positive" ? "取消误报" : "标记误报"}
+                    {detail.verdict === "false_positive" ? t.logs.unmarkFp : t.logs.markFp}
                   </Button>
                   <Button
                     variant="outline"
@@ -500,7 +507,7 @@ function LogsPageInner() {
                     className="h-7 border-info/40 bg-transparent text-[12px] text-info hover:bg-info/10"
                   >
                     <ShieldAlert className="mr-1 h-3.5 w-3.5" />
-                    {detail.verdict === "missed" ? "取消漏报" : "标记漏报"}
+                    {detail.verdict === "missed" ? t.logs.unmarkMissed : t.logs.markMissed}
                   </Button>
                   <Button
                     variant="outline"
@@ -510,7 +517,7 @@ function LogsPageInner() {
                     className="h-7 border-danger/40 bg-transparent text-[12px] text-danger hover:bg-danger/10"
                   >
                     <ShieldCheck className="mr-1 h-3.5 w-3.5" />
-                    {detail.verdict === "confirmed" ? "取消确认" : "确认攻击"}
+                    {detail.verdict === "confirmed" ? t.logs.unmarkConfirmed : t.logs.markConfirmed}
                   </Button>
                 </div>
                 {(detail.verdict === "false_positive" || detail.verdict === "missed") && (
@@ -520,7 +527,7 @@ function LogsPageInner() {
                     className="mt-3 h-7 bg-accent text-[12px] text-accent-foreground hover:bg-accent/90"
                   >
                     <Bot className="mr-1 h-3.5 w-3.5" />
-                    交给 AI {detail.verdict === "false_positive" ? "压制误报" : "覆盖漏报"}
+                    {t.logs.handoffPrefix}{detail.verdict === "false_positive" ? t.logs.handoffSuppress : t.logs.handoffCover}
                   </Button>
                 )}
               </section>

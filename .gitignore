@@ -88,6 +88,19 @@ output.log
 *.xlsx
 *.csv
 
+# worktree 预览运行时文件（临时，不入 git）
+.preview
+
+# 本地 TLS 证书（entrypoint 会自动生成自签名证书）
+tls/
+*.pem
+*.key
+*.crt
+*.der
+
+# 本地 docker-compose 覆盖文件
+docker-compose.override.yml
+
 # Preview files
 .preview
 

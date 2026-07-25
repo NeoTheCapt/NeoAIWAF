@@ -18,6 +18,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/lib/i18n";
 
 interface ReportMeta {
   id: string;
@@ -33,10 +34,10 @@ interface ReportMeta {
   } | null;
 }
 
-function rangeLabel(hours: number): string {
-  if (hours <= 24) return "近 24 小时";
-  if (hours <= 168) return "近 7 天";
-  return "近 30 天";
+function rangeLabel(hours: number, t: { range24h: string; range7d: string; range30d: string }): string {
+  if (hours <= 24) return t.range24h;
+  if (hours <= 168) return t.range7d;
+  return t.range30d;
 }
 
 interface ReportDetail extends ReportMeta {
@@ -51,6 +52,7 @@ interface ApiJson<T> {
 
 export default function AuditPage() {
   const router = useRouter();
+  const { t, fmt } = useI18n();
   const [reports, setReports] = useState<ReportMeta[] | null>(null);
   const [range, setRange] = useState("7d");
   const [detail, setDetail] = useState<ReportDetail | null>(null);
@@ -60,7 +62,8 @@ export default function AuditPage() {
     const res = await fetch("/api/audit", { cache: "no-store" });
     const json = (await res.json()) as ApiJson<{ items: ReportMeta[] }>;
     if (json.success && json.data) setReports(json.data.items);
-    else toast.error(json.error ?? "加载报告失败");
+    else toast.error(json.error ?? t.audit.loadFailed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -88,7 +91,7 @@ export default function AuditPage() {
     if (json.success && json.data) {
       setDetail(json.data);
     } else {
-      toast.error(json.error ?? "加载报告失败");
+      toast.error(json.error ?? t.audit.loadFailed);
     }
   }
 
@@ -96,11 +99,11 @@ export default function AuditPage() {
     const res = await fetch(`/api/audit?id=${id}`, { method: "DELETE" });
     const json = (await res.json()) as ApiJson<unknown>;
     if (json.success) {
-      toast.success("报告已删除");
+      toast.success(t.audit.deleted);
       if (detail?.id === id) setDetail(null);
       load();
     } else {
-      toast.error(json.error ?? "删除失败");
+      toast.error(json.error ?? t.audit.deleteFailed);
     }
   }
 
@@ -108,18 +111,15 @@ export default function AuditPage() {
 
   return (
     <div>
-      <PageHeader
-        title="AI 审计"
-        description="审计报告已并入 AI 助手（作为内置 prompt 模板），助手调用日志/统计工具分析后生成并归档"
-      >
+      <PageHeader title={t.audit.title} description={t.audit.description}>
         <Select value={range} onValueChange={setRange}>
           <SelectTrigger className="h-8 w-36 border-input bg-raised text-[12.5px]">
             <SelectValue />
           </SelectTrigger>
           <SelectContent className="border-border bg-popover">
-            <SelectItem value="24h">近 24 小时</SelectItem>
-            <SelectItem value="7d">近 7 天</SelectItem>
-            <SelectItem value="30d">近 30 天</SelectItem>
+            <SelectItem value="24h">{t.audit.range24h}</SelectItem>
+            <SelectItem value="7d">{t.audit.range7d}</SelectItem>
+            <SelectItem value="30d">{t.audit.range30d}</SelectItem>
           </SelectContent>
         </Select>
         <Button
@@ -128,7 +128,7 @@ export default function AuditPage() {
           className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
         >
           <Sparkles className="mr-1 h-3.5 w-3.5" />
-          在 AI 助手中生成
+          {t.audit.generate}
         </Button>
       </PageHeader>
 
@@ -137,7 +137,7 @@ export default function AuditPage() {
         <Card className="h-fit border-border bg-card xl:col-span-1">
           <CardHeader className="pb-2">
             <CardTitle className="text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
-              历史报告
+              {t.audit.historyTitle}
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-2 px-3 pb-3">
@@ -146,7 +146,7 @@ export default function AuditPage() {
             ) : reports.length === 0 ? (
               <div className="flex h-32 flex-col items-center justify-center gap-2 text-[12.5px] text-muted-foreground">
                 <FileSearch className="h-5 w-5" />
-                暂无报告，选择时间范围后生成
+                {t.audit.emptyHistory}
               </div>
             ) : (
               reports.map((r) => (
@@ -181,10 +181,10 @@ export default function AuditPage() {
                   </div>
                   <div className="mt-1 flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground">
                     <span>{formatTime(r.created_at)}</span>
-                    <span>{rangeLabel(r.range_hours)}</span>
-                    <span>{r.stats?.event_count ?? 0} 事件</span>
+                    <span>{rangeLabel(r.range_hours, t.audit)}</span>
+                    <span>{fmt(t.audit.summaryEvents, { count: r.stats?.event_count ?? 0 })}</span>
                     {r.stats?.blocked !== undefined && (
-                      <span className="text-[#fb4d6d]">拦截 {r.stats.blocked}</span>
+                      <span className="text-[#fb4d6d]">{fmt(t.audit.summaryBlocked, { count: r.stats.blocked })}</span>
                     )}
                   </div>
                 </div>
@@ -197,14 +197,14 @@ export default function AuditPage() {
         <Card className="border-border bg-card xl:col-span-2">
           <CardHeader className="pb-2">
             <CardTitle className="text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
-              {detail ? detail.title : "报告预览"}
+              {detail ? detail.title : t.audit.previewTitle}
             </CardTitle>
           </CardHeader>
           <CardContent>
             {!viewingText && (
               <div className="flex h-64 flex-col items-center justify-center gap-3 text-[13px] text-muted-foreground">
                 <Sparkles className="h-6 w-6 text-phosphor/50" />
-                点击「在 AI 助手中生成」，助手将调用日志/统计工具分析后产出报告并归档
+                {t.audit.emptyPreview}
               </div>
             )}
             {viewingText && (

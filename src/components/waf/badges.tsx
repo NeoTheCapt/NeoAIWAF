@@ -1,6 +1,7 @@
 "use client";
 
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/lib/i18n";
 
 const SEVERITY_STYLE: Record<string, string> = {
   critical: "text-[#fb4d6d] border-[#fb4d6d]/40 bg-[#fb4d6d]/10",
@@ -15,17 +16,7 @@ const ACTION_STYLE: Record<string, string> = {
   passed: "text-[#2dd4bf] border-[#2dd4bf]/40 bg-[#2dd4bf]/10",
 };
 
-const CATEGORY_LABEL: Record<string, string> = {
-  sqli: "SQL 注入",
-  xss: "XSS 跨站脚本",
-  lfi: "路径穿越",
-  rce: "命令执行",
-  rfi: "远程文件包含",
-  scanner: "扫描器探测",
-  protocol: "协议违规",
-  encoding: "编码异常",
-  custom: "自定义",
-};
+type CategoryMap = Record<string, string>;
 
 export function SeverityBadge({ value }: { value: string | null | undefined }) {
   const key = (value ?? "medium").toLowerCase();
@@ -42,8 +33,10 @@ export function SeverityBadge({ value }: { value: string | null | undefined }) {
 }
 
 export function ActionBadge({ value }: { value: string | null | undefined }) {
+  const { t } = useI18n();
   const key = (value ?? "passed").toLowerCase();
-  const label = key === "blocked" ? "已拦截" : key === "detected" ? "仅检测" : "已放行";
+  const label =
+    key === "blocked" ? t.action.blocked : key === "detected" ? t.action.detected : t.action.passed;
   return (
     <span
       className={cn(
@@ -57,8 +50,9 @@ export function ActionBadge({ value }: { value: string | null | undefined }) {
 }
 
 export function CategoryLabel({ value }: { value: string | null | undefined }) {
+  const { t } = useI18n();
   if (!value) return <span className="text-muted-foreground">-</span>;
-  return <span className="text-[12.5px]">{CATEGORY_LABEL[value] ?? value}</span>;
+  return <span className="text-[12.5px]">{(t.category as CategoryMap)[value] ?? value}</span>;
 }
 
 export function StatusDot({ on, label }: { on: boolean; label?: string }) {
@@ -75,7 +69,11 @@ export function StatusDot({ on, label }: { on: boolean; label?: string }) {
   );
 }
 
-export function categoryLabel(value: string | null | undefined): string {
+/** 纯函数版本：由调用方传入语言包中的分类映射（t.category） */
+export function categoryLabel(
+  value: string | null | undefined,
+  labels?: CategoryMap
+): string {
   if (!value) return "-";
-  return CATEGORY_LABEL[value] ?? value;
+  return labels?.[value] ?? value;
 }

@@ -38,6 +38,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatTime } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 
 interface App {
   id: string;
@@ -91,6 +92,7 @@ export default function AppsPage() {
   const [form, setForm] = useState(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState<App | null>(null);
+  const { t, fmt } = useI18n();
 
   const load = useCallback(async () => {
     const [appsRes, setsRes, infoRes] = await Promise.all([
@@ -102,9 +104,10 @@ export default function AppsPage() {
     const setsJson = (await setsRes.json()) as ApiJson<{ items: RuleSet[] }>;
     const infoJson = (await infoRes.json()) as ApiJson<SystemInfo>;
     if (appsJson.success && appsJson.data) setApps(appsJson.data.items);
-    else toast.error(appsJson.error ?? "加载应用失败");
+    else toast.error(appsJson.error ?? t.apps.loadFailed);
     if (setsJson.success && setsJson.data) setRuleSets(setsJson.data.items);
     if (infoJson.success && infoJson.data) setSysInfo(infoJson.data);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -133,7 +136,7 @@ export default function AppsPage() {
 
   async function save() {
     if (!form.name.trim() || !form.slug.trim() || !form.upstream_url.trim()) {
-      toast.error("名称、接入标识、上游地址均为必填");
+      toast.error(t.apps.requiredTip);
       return;
     }
     setSaving(true);
@@ -153,12 +156,12 @@ export default function AppsPage() {
         body: JSON.stringify(payload),
       });
       const json = (await res.json()) as ApiJson<unknown>;
-      if (!json.success) throw new Error(json.error ?? "保存失败");
-      toast.success(editing ? "应用已更新" : "应用已接入");
+      if (!json.success) throw new Error(json.error ?? t.apps.saveFailed);
+      toast.success(editing ? t.apps.updated : t.apps.created);
       setDialogOpen(false);
       load();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "保存失败");
+      toast.error(err instanceof Error ? err.message : t.apps.saveFailed);
     } finally {
       setSaving(false);
     }
@@ -172,10 +175,14 @@ export default function AppsPage() {
     });
     const json = (await res.json()) as ApiJson<unknown>;
     if (json.success) {
-      toast.success(app.enabled ? `已停用「${app.name}」` : `已启用「${app.name}」`);
+      toast.success(
+        app.enabled
+          ? fmt(t.apps.disabledToast, { name: app.name })
+          : fmt(t.apps.enabledToast, { name: app.name })
+      );
       load();
     } else {
-      toast.error(json.error ?? "操作失败");
+      toast.error(json.error ?? t.apps.opFailed);
     }
   }
 
@@ -184,19 +191,19 @@ export default function AppsPage() {
     const res = await fetch(`/api/apps/${deleting.id}`, { method: "DELETE" });
     const json = (await res.json()) as ApiJson<unknown>;
     if (json.success) {
-      toast.success("应用已删除");
+      toast.success(t.apps.deleted);
       setDeleting(null);
       load();
     } else {
-      toast.error(json.error ?? "删除失败");
+      toast.error(json.error ?? t.apps.deleteFailed);
     }
   }
 
   return (
     <div>
       <PageHeader
-        title="应用接入"
-        description="业务站点以独立域名接入 WAF 网关，流量经引擎检测后反代至下游上游"
+        title={t.apps.title}
+        description={t.apps.description}
       >
         <Button
           onClick={openCreate}
@@ -204,7 +211,7 @@ export default function AppsPage() {
           size="sm"
         >
           <Plus className="mr-1 h-3.5 w-3.5" />
-          接入应用
+          {t.apps.create}
         </Button>
       </PageHeader>
 
@@ -214,7 +221,8 @@ export default function AppsPage() {
           <CardContent className="flex flex-wrap items-center gap-x-6 gap-y-2 px-5 py-3 text-[12px]">
             <span className="flex items-center gap-1.5 text-muted-foreground">
               <ShieldCheck className="h-3.5 w-3.5 text-phosphor" />
-              流量路径：客户端 → <span className="font-mono text-phosphor">WAF 网关</span>（独立入口
+              {t.apps.trafficPath} <span className="font-mono text-phosphor">{t.apps.gateway}</span>
+              {t.apps.standaloneEntry}
               <a
                 href={sysInfo.gateway.url}
                 target="_blank"
@@ -223,10 +231,10 @@ export default function AppsPage() {
               >
                 {sysInfo.gateway.url.replace(/^https?:\/\//, "")}
               </a>
-              ）→ 下游业务站点
+              {t.apps.toDownstream}
             </span>
             <span className="text-muted-foreground/70">
-              生产接入：将业务域名 CNAME 到网关入口，并在应用上配置该域名
+              {t.apps.productionTip}
             </span>
           </CardContent>
         </Card>
@@ -240,20 +248,20 @@ export default function AppsPage() {
             </div>
           ) : apps.length === 0 ? (
             <div className="flex h-40 items-center justify-center text-[13px] text-muted-foreground">
-              尚未接入任何应用，点击右上角「接入应用」开始
+              {t.apps.empty}
             </div>
           ) : (
             <div className="overflow-x-auto">
             <table className="w-full min-w-[820px] text-left">
               <thead>
                 <tr className="border-b border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
-                  <th className="px-5 py-2.5 font-medium">应用</th>
-                  <th className="py-2.5 font-medium">业务访问地址（经 WAF 网关）</th>
-                  <th className="py-2.5 font-medium">下游上游</th>
-                  <th className="py-2.5 font-medium">模式</th>
-                  <th className="py-2.5 font-medium">规则集</th>
-                  <th className="py-2.5 font-medium">状态</th>
-                  <th className="py-2.5 pr-5 text-right font-medium">操作</th>
+                  <th className="px-5 py-2.5 font-medium">{t.apps.colApp}</th>
+                  <th className="py-2.5 font-medium">{t.apps.colAccessUrl}</th>
+                  <th className="py-2.5 font-medium">{t.apps.colUpstream}</th>
+                  <th className="py-2.5 font-medium">{t.apps.colMode}</th>
+                  <th className="py-2.5 font-medium">{t.apps.colRuleset}</th>
+                  <th className="py-2.5 font-medium">{t.common.status}</th>
+                  <th className="py-2.5 pr-5 text-right font-medium">{t.common.actions}</th>
                 </tr>
               </thead>
               <tbody>
@@ -270,7 +278,7 @@ export default function AppsPage() {
                           <div>
                             <div className="font-medium text-foreground">{app.name}</div>
                             <div className="font-mono text-[10.5px] text-muted-foreground">
-                              {formatTime(app.created_at)} 接入
+                              {t.apps.joinedAt} {formatTime(app.created_at)}
                             </div>
                           </div>
                         </div>
@@ -286,7 +294,7 @@ export default function AppsPage() {
                                 variant="outline"
                                 className="border-phosphor/30 bg-phosphor/10 font-mono text-[9px] uppercase text-phosphor"
                               >
-                                业务域名
+                                {t.apps.businessDomain}
                               </Badge>
                             </div>
                           )}
@@ -315,14 +323,14 @@ export default function AppsPage() {
                               : "border-[#fbbf24]/40 bg-[#fbbf24]/10 font-mono text-[10px] uppercase text-[#fbbf24]"
                           }
                         >
-                          {app.mode === "protection" ? "拦截模式" : "检测模式"}
+                          {app.mode === "protection" ? t.apps.modeProtection : t.apps.modeDetection}
                         </Badge>
                       </td>
                       <td className="py-3 text-[12px] text-muted-foreground">
-                        {boundSet ? `${boundSet.name} v${boundSet.version}` : "默认规则集"}
+                        {boundSet ? `${boundSet.name} v${boundSet.version}` : t.apps.defaultRuleset}
                       </td>
                       <td className="py-3">
-                        <StatusDot on={app.enabled} label={app.enabled ? "防护中" : "已停用"} />
+                        <StatusDot on={app.enabled} label={app.enabled ? t.common.protecting : t.common.disabledState} />
                       </td>
                       <td className="py-3 pr-5">
                         <div className="flex items-center justify-end gap-1.5">
@@ -363,23 +371,23 @@ export default function AppsPage() {
         <DialogContent className="border-border bg-card sm:max-w-[520px]">
           <DialogHeader>
             <DialogTitle className="text-[15px]">
-              {editing ? `编辑应用 · ${editing.name}` : "接入新应用"}
+              {editing ? fmt(t.apps.dialogEdit, { name: editing.name }) : t.apps.dialogCreate}
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-1">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label className="text-[12px] text-muted-foreground">应用名称</Label>
+                <Label className="text-[12px] text-muted-foreground">{t.apps.fieldName}</Label>
                 <Input
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  placeholder="例如：官网前台"
+                  placeholder={t.apps.fieldNamePlaceholder}
                   className="border-input bg-raised text-[13px]"
                 />
               </div>
               <div className="space-y-1.5">
                 <Label className="text-[12px] text-muted-foreground">
-                  接入标识 (slug，预览路径用)
+                  {t.apps.fieldSlug}
                 </Label>
                 <Input
                   value={form.slug}
@@ -391,18 +399,18 @@ export default function AppsPage() {
             </div>
             <div className="space-y-1.5">
               <Label className="text-[12px] text-muted-foreground">
-                业务域名（生产模式按 Host 路由，需 CNAME 到 WAF 网关）
+                {t.apps.fieldDomain}
               </Label>
               <Input
                 value={form.domain}
                 onChange={(e) => setForm({ ...form, domain: e.target.value })}
-                placeholder="shop.example.com（可选）"
+                placeholder={t.apps.fieldDomainPlaceholder}
                 className="border-input bg-raised font-mono text-[13px]"
               />
             </div>
             <div className="space-y-1.5">
               <Label className="text-[12px] text-muted-foreground">
-                下游上游地址（WAF 检测通过后转发到此地址）
+                {t.apps.fieldUpstream}
               </Label>
               <Input
                 value={form.upstream_url}
@@ -413,7 +421,7 @@ export default function AppsPage() {
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label className="text-[12px] text-muted-foreground">防护模式</Label>
+                <Label className="text-[12px] text-muted-foreground">{t.apps.fieldMode}</Label>
                 <Select
                   value={form.mode}
                   onValueChange={(v) =>
@@ -424,13 +432,13 @@ export default function AppsPage() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent className="border-border bg-popover">
-                    <SelectItem value="protection">拦截模式（命中即阻断）</SelectItem>
-                    <SelectItem value="detection">检测模式（仅记录告警）</SelectItem>
+                    <SelectItem value="protection">{t.apps.modeProtectionFull}</SelectItem>
+                    <SelectItem value="detection">{t.apps.modeDetectionFull}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label className="text-[12px] text-muted-foreground">绑定规则集</Label>
+                <Label className="text-[12px] text-muted-foreground">{t.apps.fieldRuleset}</Label>
                 <Select
                   value={form.rule_set_id || "__default__"}
                   onValueChange={(v) =>
@@ -441,11 +449,11 @@ export default function AppsPage() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent className="border-border bg-popover">
-                    <SelectItem value="__default__">默认规则集</SelectItem>
+                    <SelectItem value="__default__">{t.apps.defaultRuleset}</SelectItem>
                     {ruleSets.map((s) => (
                       <SelectItem key={s.id} value={s.id}>
                         {s.name} v{s.version}
-                        {s.status !== "active" ? "（未激活）" : ""}
+                        {s.status !== "active" ? t.apps.inactiveSuffix : ""}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -453,25 +461,25 @@ export default function AppsPage() {
               </div>
             </div>
             <div className="space-y-1.5">
-              <Label className="text-[12px] text-muted-foreground">描述</Label>
+              <Label className="text-[12px] text-muted-foreground">{t.apps.fieldDescription}</Label>
               <Textarea
                 value={form.description}
                 onChange={(e) => setForm({ ...form, description: e.target.value })}
-                placeholder="应用用途说明（可选）"
+                placeholder={t.apps.fieldDescriptionPlaceholder}
                 rows={2}
                 className="border-input bg-raised text-[13px]"
               />
             </div>
             {form.slug && sysInfo && (
               <div className="space-y-1 rounded-md border border-phosphor/20 bg-phosphor/5 px-3 py-2 font-mono text-[11.5px] text-phosphor">
-                <div>预览访问：{sysInfo.gateway.url}/{form.slug}/…</div>
-                {form.domain && <div>生产访问：https://{form.domain}/（CNAME → 网关入口）</div>}
+                <div>{t.apps.previewAccess} {sysInfo.gateway.url}/{form.slug}/…</div>
+                {form.domain && <div>{t.apps.productionAccess} https://{form.domain}/</div>}
               </div>
             )}
           </div>
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => setDialogOpen(false)}>
-              取消
+              {t.common.cancel}
             </Button>
             <Button
               size="sm"
@@ -479,7 +487,7 @@ export default function AppsPage() {
               disabled={saving}
               className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
             >
-              {saving ? "保存中…" : editing ? "保存修改" : "确认接入"}
+              {saving ? t.common.saving : editing ? t.common.saveChanges : t.common.confirmCreate}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -489,18 +497,18 @@ export default function AppsPage() {
       <AlertDialog open={!!deleting} onOpenChange={(v) => !v && setDeleting(null)}>
         <AlertDialogContent className="border-border bg-card">
           <AlertDialogHeader>
-            <AlertDialogTitle className="text-[15px]">确认删除应用？</AlertDialogTitle>
+            <AlertDialogTitle className="text-[15px]">{t.apps.deleteTitle}</AlertDialogTitle>
             <AlertDialogDescription className="text-[13px]">
-              将删除「{deleting?.name}」及其接入配置，已产生的日志与审计数据保留。此操作不可撤销。
+              {fmt(t.apps.deleteDescription, { name: deleting?.name ?? "" })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="border-border bg-transparent">取消</AlertDialogCancel>
+            <AlertDialogCancel className="border-border bg-transparent">{t.common.cancel}</AlertDialogCancel>
             <AlertDialogAction
               onClick={remove}
               className="bg-destructive text-white hover:bg-destructive/85"
             >
-              确认删除
+              {t.common.confirmDelete}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

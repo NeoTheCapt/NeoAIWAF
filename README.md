@@ -1,99 +1,136 @@
 # NeoAIWAF
 
-基于 ModSecurity 规则引擎理念、以反向代理方式接入应用的 **AI Web 应用防火墙（WAF）平台**。内置 SecRule 兼容检测引擎、多版本规则集管理、完整日志体系，并深度融合 AI 能力（审计报告、规则生成、安全助手）。
+> AI 增强的 Web 应用防火墙平台 —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）与 OWASP CRS 4.28.0 原版规则，以反向代理方式接入业务，配合 AI 安全助手完成规则运营、日志研判与审计报告。
 
-## 核心功能
+[English](README.en.md) | 中文
 
-- **反向代理接入**：业务应用按域名（Host 路由）或路径前缀接入，流量经 WAF 检测后转发上游
-- **ModSecurity 兼容引擎**：自研 SecRule 子集解析与执行（变量/操作符/链式规则/转换函数），内置 OWASP 核心规则集（SQLi/XSS/LFI/RCE/RFI 等 18 条）
-- **规则管理**：规则 CRUD、启用/禁用、沙箱调试，多规则集与版本克隆
-- **日志管理**：拦截事件与访问日志查询、筛选、CSV 导出、仪表盘可视化
-- **AI 审计报告**：对安全事件做 AI 分析与异常识别，流式生成审计报告
-- **AI 规则生成**：基于威胁描述自动生成 SecRule 候选规则（语法校验后入库）
-- **AI 安全助手**：流式对话，提供安全咨询与规则调试指导
-- **配置热生效**：应用/规则/设置变更即时生效，无需重启网关
+---
 
-## 架构
+## 核心特性
 
-```
-                 ┌────────────────────────────────────────────────┐
-                 │                单进程三服务                     │
- browser ───────►│  管理后台 (Next.js)              :5000         │
-                 └────────────────────────────────────────────────┘
-                 ┌────────────────────────────────────────────────┐
-                 │  WAF 网关（检测 + 反代）          :5100 / 80/443│
-   业务流量 ────►│  Host 域名路由 / slug 路径路由                 │
-                 │  SecRule 引擎 ──命中──► 403 拦截页             │
-                 └───────────────────────┬────────────────────────┘
-                                         ▼
-                 ┌────────────────────────────────────────────────┐
-                 │  下游业务上游（内置演示站点 :5200，可关）        │
-                 └────────────────────────────────────────────────┘
-```
+### 防护引擎（ModSecurity 兼容）
 
-生产推荐形态为 **OpenResty（nginx+Lua）前置**：nginx 作为 80/443 唯一入口承担 TLS 终止与高并发接入，Lua 在 access 阶段同步调用 Node 检测端点 `/__waf/inspect`，业务流量不经 Node 转发。
+- **SecRule 兼容引擎**：支持 TX 变量、`%{tx.xxx}` 宏展开、`setvar`（set/inc/dec、`&TX` 计数）、`capture` 捕获组、SecAction / SecDefaultAction / SecMarker、`skipAfter` 锚点跳转、规则链（chain）
+- **CRS 协同检测异常评分模型**：901 初始化阈值/分值 → 9xx 攻击规则按 Paranoia Level 记分 → 949 汇总 `blocking_inbound_anomaly_score` 超阈值阻断
+- **OWASP CRS 4.28.0 官方原版规则**：收录 320/351 条（91%）+ 25 个 `.data` 文件（`@pmFromFile`），零改写入库为默认规则集
+- 支持操作符 `@rx @pm @pmFromFile @contains @streq @beginsWith @endsWith @within @gt @ge @lt @eq @detectSQLi @detectXSS @ipMatch @validateByteRange` 及 20 种 `t:` 转换函数
+
+### 接入与拓扑
+
+- **三服务拓扑**（同一进程）：管理后台 `5000` / WAF 网关 `5100`（检测 + 反代一体化）/ 演示下游 `5200`
+- 两级路由：`Host` 头命中应用域名（生产语义，CNAME 接入）→ 首段路径 slug（预览语义）
+- 防护模式 `protection`（命中即拦）/ 检测模式 `detection`（仅记录），引擎总开关支持全局旁路
+- 配置热生效：管理端变更后经 `POST /__waf/reload` 即时失效网关缓存（15s TTL 兜底）
+
+### AI 安全助手
+
+- **工具化读写**（21 个工具）：11 个读工具（日志/统计/应用/规则/规则集/设置/LLM 配置/变更）+ 10 个写工具（规则与应用增删改、设置修改、日志研判、报告归档、变更回滚）
+- **写操作确认**：所有写操作挂起为确认卡片，人工批准后执行；执行前后快照落 `change_logs`
+- **一键回滚**：任意写操作按快照反向恢复，全程审计留痕
+- **日志研判闭环**：日志中心标记误报/漏报 → 一键移交 AI → AI 压制误报或补漏报覆盖
+- **审计并入助手**：安全审计报告作为内置 prompt 模板，由助手调用日志/统计工具生成并归档
+- 流式输出（SSE）：打字机渲染 + 工具调用过程可视化
+
+### LLM 自定义配置
+
+- 多 provider：内置默认 / OpenAI 兼容 / Anthropic，支持 base_url、API Key（脱敏存储展示）、model、temperature、max_tokens、top_p、扩展 JSON 参数
+- 多配置管理、默认切换、启用开关、连接测试
+
+### 界面与体验
+
+- 暗色 SOC 指挥舱风格（Dark-Only），信息密度优先
+- **多语言**：简体中文 / English，设置页一键切换，本地持久化
+- **移动端适配**：抽屉式导航 + 表格横向滚动 + 表单单列布局
+
+### 生产部署
+
+- **compose 高性能模式（推荐）**：OpenResty（nginx+Lua）为唯一流量入口 80/443，access 阶段同步调用检测端点 `/__waf/inspect`，放行流量直连上游不经 Node 转发
+- **all-in-one 单容器**：Node 网关直开 80/443，自带 HTTPS（证书缺失时自动生成自签名）
+- 非 root 运行、fail-close 接入层、健康检查 `GET /__waf/health`
+
+---
 
 ## 快速开始
 
-### 方式一：Docker Compose（生产推荐，nginx 接入层）
+### 环境变量
 
 ```bash
-cp .env.example .env   # 填入 Supabase 与 LLM 密钥
-docker compose up -d --build
+cp .env.example .env
+# 必填：COZE_SUPABASE_URL / COZE_SUPABASE_SERVICE_ROLE_KEY 等数据库凭证
+# 可选：WAF_INTERNAL_TOKEN（内部端点鉴权）、WAF_DEMO_ENABLED=false（关闭演示站点）
 ```
 
-- 80/443：OpenResty 接入层（业务流量入口，TLS 自动自签兜底，可挂载正式证书）
-- 5000：管理后台
-
-### 方式二：all-in-one 单容器（简易）
+### 开发（沙箱）
 
 ```bash
+coze dev        # 安装依赖并启动（Next 后台 5000 + 网关 5100 + 演示站 5200）
+```
+
+访问管理后台 `http://localhost:5000`，默认已内置：
+
+- **OWASP CRS 4.28.0 规则集**（默认）与 NeoAIWAF 精选规则集
+- 演示应用 `demo-shop`：通过网关访问 `http://localhost:5100/demo/` 验证检测
+
+### 回归验证（网关 5100）
+
+```bash
+# SQLi 应 403（CRS 942100 libinjection 命中）
+curl "http://127.0.0.1:5100/demo/api/products?q=1%27%20OR%20%271%27%3D%271"
+# XSS 应 403
+curl "http://127.0.0.1:5100/demo/search?q=<script>alert(1)</script>"
+# 正常流量应 200
+curl "http://127.0.0.1:5100/demo/api/products?q=phone"
+# Host 域名路由
+curl -H "Host: demo-shop.neoaiwaf.local" "http://127.0.0.1:5100/api/products"
+```
+
+### Docker 部署
+
+```bash
+# compose 高性能模式（OpenResty 接入层 + Node 三服务）
+docker compose up -d --build
+
+# 或 all-in-one 单容器
 docker build -t neoaiwaf .
 docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env neoaiwaf
 ```
 
-Node 网关直接监听 80/443（`WAF_TLS_REDIRECT_HTTP=true` 可开 80→443 跳转）。
+---
 
-### 方式三：本地开发
+## 目录结构
 
-```bash
-pnpm install
-bash scripts/dev.sh    # 管理后台 :5000 / 网关 :5100 / 演示站点 :5200
+```
+├── src/
+│   ├── server.ts                  # 进程入口（Next 后台 + WAF 网关 + 演示站）
+│   ├── app/                       # 管理后台（Next.js App Router）
+│   │   ├── api/                   # apps/rules/rulesets/logs/stats/settings/audit/
+│   │   │                          # chat/changes/llm-configs/system/ai 等 REST 接口
+│   │   └── */page.tsx             # 仪表盘/应用/规则/日志/审计/AI 助手/设置
+│   ├── lib/
+│   │   ├── gateway/               # WAF 网关（一体化反代 + /__waf/inspect 检测端点）
+│   │   ├── waf/                   # 引擎：parser/operators/engine/store/seed/block-page/log
+│   │   ├── ai/                    # AI 工具注册表 + 编排器（tool_call 协议/确认挂起/SSE）
+│   │   ├── llm/                   # 多 provider 调用层
+│   │   ├── i18n/                  # 多语言（zh-CN/en-US 语言包 + Provider）
+│   │   └── demo-shop/             # 演示业务站点
+│   └── storage/database/shared/   # Drizzle schema（改动后 coze-coding-ai db upgrade）
+├── crs-data/                      # CRS 4.28.0 原版资源：crs-rules.json + 25 个 .data
+├── scripts/import-crs.mjs         # CRS tarball → crs-data 收录工具（可重跑）
+├── docker/gateway/                # OpenResty 接入层（Dockerfile/nginx.conf/Lua）
+├── AGENTS.md                      # 工程规范（架构/陷阱/验证清单）
+└── DESIGN.md                      # 视觉规范（暗色 SOC 风格）
 ```
 
-## 环境变量
+## 多语言
 
-见 [.env.example](.env.example)。关键项：
-
-| 变量 | 说明 |
-|------|------|
-| `COZE_SUPABASE_URL` / `COZE_SUPABASE_ANON_KEY` / `COZE_SUPABASE_SERVICE_ROLE_KEY` | PostgreSQL（Supabase）连接 |
-| `COZE_WORKLOAD_IDENTITY_API_KEY` / `COZE_INTEGRATION_MODEL_BASE_URL` | LLM 服务接入 |
-| `WAF_GATEWAY_PORT` / `WAF_GATEWAY_TLS_PORT` | 网关 HTTP/HTTPS 端口 |
-| `WAF_INTERNAL_TOKEN` | 内部端点（inspect/reload）跨容器鉴权令牌 |
-| `WAF_UPSTREAM_LOOPBACK_ALIAS` | compose 模式下回环上游的别名重写 |
+- 界面语言：**设置页 → 界面语言**，支持简体中文 / English，选择持久化于浏览器本地
+- 语言包位于 `src/lib/i18n/`：`zh-CN.ts` 为基线（类型来源），`en-US.ts` 必须与之同构
+- 新增文案：先在 `zh-CN.ts` 添加 key，再在 `en-US.ts` 补齐，页面通过 `useI18n()` 的 `t` 对象引用
 
 ## 技术栈
 
-- **Framework**：Next.js 16 (App Router) + React 19 + TypeScript 5
-- **UI**：shadcn/ui (Radix UI) + Tailwind CSS 4（暗色 SOC 风格）
-- **数据库**：Supabase (Postgres)，全表 RLS
-- **AI**：流式 SSE（审计报告 / Chatbot）
-- **接入层**：OpenResty (nginx + Lua)
+Next.js 16 (App Router) · React 19 · TypeScript 5 · Tailwind CSS 4 · shadcn/ui · Drizzle + Supabase (Postgres) · OpenResty（生产接入层）
 
-## 项目结构
+## License
 
-```
-src/
-├── server.ts                 # 进程入口（单进程三服务）
-├── app/                      # 管理后台（页面 + API 路由）
-│   └── api/                  # apps/rules/rulesets/logs/stats/settings/ai/system
-├── lib/
-│   ├── gateway/server.ts     # WAF 网关（一体化反代 + /__waf/inspect 检测端点）
-│   ├── demo-shop/server.ts   # 内置演示业务站点
-│   └── waf/                  # SecRule 引擎（parser/operators/engine/store/seed）
-├── storage/database/         # Drizzle schema + Supabase 客户端
-docker/
-├── entrypoint.sh             # all-in-one 容器入口（自签证书兜底）
-└── gateway/                  # OpenResty 接入层（nginx.conf + Lua + Dockerfile）
-```
+MIT

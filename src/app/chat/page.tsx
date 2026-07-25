@@ -20,6 +20,7 @@ import { Markdown } from "@/components/waf/markdown";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/lib/i18n";
 
 interface ToolActivity {
   name: string;
@@ -61,29 +62,30 @@ interface ChatEvent {
   message?: string;
 }
 
-/** prompt 快捷模板（含 AI 安全审计） */
+/** prompt 快捷模板（含 AI 安全审计）；prompt 为发给 LLM 的指令，固定中文 */
 const PROMPT_TEMPLATES = [
   {
-    label: "安全审计报告",
+    key: "audit",
     prompt:
       "请生成最近 24 小时的安全审计报告：先用工具获取统计与日志样本，分析攻击总量与趋势、攻击类型分布、TOP 来源 IP 与目标 URI、高危事件样本与对应规则命中情况，评估引擎检测有效性，最后给出按优先级排序的加固建议。用 markdown 结构化输出完整报告。",
   },
   {
-    label: "误报分析",
+    key: "fp",
     prompt:
       "请分析最近的拦截日志，找出疑似误报的记录（如正常业务参数被规则命中），说明命中规则与原因，并给出压制误报的规则修改建议。",
   },
   {
-    label: "攻击态势",
+    key: "situation",
     prompt: "当前平台的攻击态势如何？请查询统计数据与近期日志，总结主要攻击类型、来源与趋势，并给出防护建议。",
   },
   {
-    label: "编写 SecRule",
+    key: "secrule",
     prompt: "帮我编写一条 SecRule：拦截请求参数中包含 ../ 路径穿越序列的攻击，要求对 URL 编码做解码转换后再匹配，命中记 5 分异常分。",
   },
-];
+] as const;
 
 function ChatPageInner() {
+  const { t } = useI18n();
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
@@ -137,7 +139,7 @@ function ChatPageInner() {
         confirmation: {
           id: event.confirmation_id as string,
           tool: event.tool as string,
-          summary: event.summary ?? "待确认的写操作",
+          summary: event.summary ?? t.chat.confirmFallback,
         },
       }));
     } else if (event.type === "change_applied" && event.change_id) {
@@ -147,14 +149,14 @@ function ChatPageInner() {
         changes: [...(m.changes ?? []), { changeId: event.change_id as string, summary: event.summary ?? "" }],
       }));
     } else if (event.type === "error") {
-      throw new Error(event.message ?? "生成失败");
+      throw new Error(event.message ?? t.chat.generateFailed);
     }
   }
 
   async function consumeStream(res: Response): Promise<void> {
     if (!res.ok || !res.body) {
       const json = (await res.json().catch(() => null)) as { error?: string } | null;
-      throw new Error(json?.error ?? `请求失败 HTTP ${res.status}`);
+      throw new Error(json?.error ?? `HTTP ${res.status}`);
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -200,9 +202,9 @@ function ChatPageInner() {
       await consumeStream(res);
     } catch (err) {
       if (!(err instanceof DOMException && err.name === "AbortError")) {
-        toast.error(err instanceof Error ? err.message : "对话失败");
+        toast.error(err instanceof Error ? err.message : t.chat.chatFailed);
         patchLastAssistant((m) =>
-          m.content ? m : { ...m, content: "抱歉，本次回答生成失败，请重试。" }
+          m.content ? m : { ...m, content: t.chat.answerFailed }
         );
       }
     } finally {
@@ -238,7 +240,7 @@ function ChatPageInner() {
       }
     } catch (err) {
       if (!(err instanceof DOMException && err.name === "AbortError")) {
-        toast.error(err instanceof Error ? err.message : "操作失败");
+        toast.error(err instanceof Error ? err.message : t.chat.opFailed);
       }
     } finally {
       setStreaming(false);
@@ -255,7 +257,7 @@ function ChatPageInner() {
       const res = await fetch(`/api/changes/${changeId}/rollback`, { method: "POST" });
       const json = (await res.json()) as { success?: boolean; error?: string };
       if (!res.ok || !json.success) throw new Error(json.error ?? `HTTP ${res.status}`);
-      toast.success("已回滚该变更");
+      toast.success(t.chat.rolledBackToast);
       patchLastAssistant((m) => ({
         ...m,
         changes: (m.changes ?? []).map((c) =>
@@ -263,7 +265,7 @@ function ChatPageInner() {
         ),
       }));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "回滚失败");
+      toast.error(err instanceof Error ? err.message : t.chat.rollbackFailed);
       patchLastAssistant((m) => ({
         ...m,
         changes: (m.changes ?? []).map((c) => (c.changeId === changeId ? { ...c, rolling: false } : c)),
@@ -281,8 +283,8 @@ function ChatPageInner() {
   return (
     <div className="flex h-[calc(100vh-88px)] flex-col lg:h-[calc(100vh-40px)]">
       <PageHeader
-        title="AI 安全助手"
-        description="查询日志与统计 · 直接修改规则/应用/设置（写操作需确认，支持回滚） · 流式输出"
+        title={t.chat.title}
+        description={t.chat.description}
       >
         <Button
           variant="outline"
@@ -291,7 +293,7 @@ function ChatPageInner() {
           className="border-border bg-transparent text-muted-foreground hover:text-foreground"
         >
           <RotateCcw className="mr-1 h-3.5 w-3.5" />
-          清空对话
+          {t.chat.reset}
         </Button>
       </PageHeader>
 
@@ -303,20 +305,22 @@ function ChatPageInner() {
               <Bot className="h-6 w-6 text-phosphor" />
             </div>
             <div className="text-center">
-              <div className="text-[14px] font-medium text-foreground">NeoAI 安全运营助手已就绪</div>
+              <div className="text-[14px] font-medium text-foreground">{t.chat.emptyTitle}</div>
               <div className="mt-1 text-[12.5px] text-muted-foreground">
-                可查询日志/统计/规则，也可直接让我修改系统配置——写操作会先请你确认
+                {t.chat.emptyDesc}
               </div>
             </div>
             <div className="grid max-w-2xl grid-cols-1 gap-2 md:grid-cols-2">
-              {PROMPT_TEMPLATES.map((t) => (
+              {PROMPT_TEMPLATES.map((tpl) => (
                 <button
-                  key={t.label}
-                  onClick={() => send(t.prompt)}
+                  key={tpl.key}
+                  onClick={() => send(tpl.prompt)}
                   className="rounded-md border border-border bg-raised/50 px-3 py-2.5 text-left transition-colors hover:border-phosphor/30"
                 >
-                  <div className="font-mono text-[10.5px] uppercase tracking-widest text-phosphor">{t.label}</div>
-                  <div className="mt-1 line-clamp-2 text-[12.5px] text-muted-foreground">{t.prompt}</div>
+                  <div className="font-mono text-[10.5px] uppercase tracking-widest text-phosphor">
+                    {tpl.key === "audit" ? t.chat.templateAudit : tpl.key === "fp" ? t.chat.templateFp : tpl.key === "situation" ? t.chat.templateSituation : t.chat.templateSecRule}
+                  </div>
+                  <div className="mt-1 line-clamp-2 text-[12.5px] text-muted-foreground">{tpl.prompt}</div>
                 </button>
               ))}
             </div>
@@ -370,17 +374,17 @@ function ChatPageInner() {
                         <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
                         <div className="min-w-0 flex-1">
                           <div className="text-[12.5px] font-medium text-foreground">
-                            写操作待确认
+                            {t.chat.pendingWrite}
                             <span className="ml-2 font-mono text-[10.5px] text-warning">{m.confirmation.tool}</span>
                           </div>
                           <div className="mt-1 whitespace-pre-wrap text-[12px] leading-relaxed text-muted-foreground">
                             {m.confirmation.summary}
                           </div>
                           {m.confirmation.resolved === "approved" && (
-                            <div className="mt-2 font-mono text-[10.5px] uppercase tracking-widest text-phosphor">已批准执行</div>
+                            <div className="mt-2 font-mono text-[10.5px] uppercase tracking-widest text-phosphor">{t.chat.approved}</div>
                           )}
                           {m.confirmation.resolved === "rejected" && (
-                            <div className="mt-2 font-mono text-[10.5px] uppercase tracking-widest text-muted-foreground">已拒绝</div>
+                            <div className="mt-2 font-mono text-[10.5px] uppercase tracking-widest text-muted-foreground">{t.chat.rejected}</div>
                           )}
                           {!m.confirmation.resolved && (
                             <div className="mt-2.5 flex gap-2">
@@ -390,7 +394,7 @@ function ChatPageInner() {
                                 className="h-7 bg-phosphor text-[12px] text-black hover:bg-phosphor/90"
                               >
                                 <Check className="mr-1 h-3.5 w-3.5" />
-                                批准执行
+                                {t.chat.approve}
                               </Button>
                               <Button
                                 size="sm"
@@ -399,7 +403,7 @@ function ChatPageInner() {
                                 className="h-7 border-danger/40 bg-transparent text-[12px] text-danger hover:bg-danger/10"
                               >
                                 <X className="mr-1 h-3.5 w-3.5" />
-                                拒绝
+                                {t.chat.reject}
                               </Button>
                             </div>
                           )}
@@ -418,10 +422,10 @@ function ChatPageInner() {
                         >
                           <Check className="h-3.5 w-3.5 shrink-0 text-phosphor" />
                           <span className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground">
-                            {c.rolledBack ? "已回滚：" : "已应用："}{c.summary}
+                            {c.rolledBack ? t.chat.rolledBackPrefix : t.chat.appliedPrefix}{c.summary}
                           </span>
                           {c.rolledBack ? (
-                            <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">ROLLED BACK</span>
+                            <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">{t.chat.rolledBackTag}</span>
                           ) : (
                             <Button
                               size="sm"
@@ -431,7 +435,7 @@ function ChatPageInner() {
                               className="h-6 border-border bg-transparent px-2 text-[11px] text-muted-foreground hover:text-foreground"
                             >
                               {c.rolling ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Undo2 className="mr-1 h-3 w-3" />}
-                              回滚
+                              {t.chat.rollback}
                             </Button>
                           )}
                         </div>
@@ -444,7 +448,7 @@ function ChatPageInner() {
                       {m.content ? (
                         <Markdown content={m.content} />
                       ) : m.activities?.some((a) => a.status === "running") || m.confirmation ? null : (
-                        <span className="text-[13px] text-muted-foreground">思考中…</span>
+                        <span className="text-[13px] text-muted-foreground">{t.chat.thinking}</span>
                       )}
                     </div>
                   ) : (
@@ -470,7 +474,7 @@ function ChatPageInner() {
                 send();
               }
             }}
-            placeholder="例如：查询最近1小时的拦截日志 / 把规则 942100 临时停用 / 修改后可以随时回滚"
+            placeholder={t.chat.placeholder}
             className="min-h-[44px] flex-1 resize-none border-border bg-raised text-[13.5px] focus-visible:ring-phosphor/40"
             rows={2}
           />
@@ -489,7 +493,7 @@ function ChatPageInner() {
 
 export default function ChatPage() {
   return (
-    <Suspense fallback={<div className="flex h-full items-center justify-center text-muted-foreground">加载中…</div>}>
+    <Suspense fallback={<div className="flex h-full items-center justify-center text-muted-foreground">…</div>}>
       <ChatPageInner />
     </Suspense>
   );
