@@ -1,5 +1,7 @@
 # 项目上下文
 
+Aegis WAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式接入应用的 AI Web 应用防火墙平台。
+
 ### 版本技术栈
 
 - **Framework**: Next.js 16 (App Router)
@@ -7,59 +9,72 @@
 - **Language**: TypeScript 5
 - **UI 组件**: shadcn/ui (基于 Radix UI)
 - **Styling**: Tailwind CSS 4
+- **数据库**: Supabase (Postgres)，经 `@/storage/database/supabase-client` 访问
+- **AI**: coze-coding-dev-sdk（LLM，流式 SSE 优先）
 
 ## 目录结构
 
 ```
-├── public/                 # 静态资源
-├── scripts/                # 构建与启动脚本
-│   ├── build.sh            # 构建脚本
-│   ├── dev.sh              # 开发环境启动脚本
-│   ├── prepare.sh          # 预处理脚本
-│   └── start.sh            # 生产环境启动脚本
 ├── src/
-│   ├── app/                # 页面路由与布局
-│   ├── components/ui/      # Shadcn UI 组件库
-│   ├── hooks/              # 自定义 Hooks
-│   ├── lib/                # 工具库
-│   │   └── utils.ts        # 通用工具函数 (cn)
-│   └── server.ts           # 自定义服务端入口
-├── next.config.ts          # Next.js 配置
-├── package.json            # 项目依赖管理
-└── tsconfig.json           # TypeScript 配置
+│   ├── app/
+│   │   ├── gateway/[...path]/route.ts   # 反向代理网关（全部 HTTP 方法），流量检测与拦截入口
+│   │   ├── api/
+│   │   │   ├── apps/                    # 接入应用 CRUD
+│   │   │   ├── rulesets/                # 规则集 CRUD + [id]/clone 版本克隆
+│   │   │   ├── rules/                   # 规则 CRUD + rules/test 沙箱调试
+│   │   │   ├── logs/ + logs/export/     # 日志查询 + CSV 导出
+│   │   │   ├── stats/                   # 仪表盘聚合统计
+│   │   │   ├── settings/                # 平台配置
+│   │   │   ├── ai/audit/                # AI 审计报告生成（SSE 流式）
+│   │   │   ├── ai/generate-rule/        # AI 生成 SecRule（invoke + 解析校验）
+│   │   │   ├── audit/                   # 审计报告查询/删除
+│   │   │   ├── chat/                    # AI 安全助手（SSE 流式）
+│   │   │   └── demo-app/                # 内置演示上游（验证反代链路）
+│   │   ├── page.tsx                     # 仪表盘
+│   │   ├── apps|rules|logs|audit|chat|settings/page.tsx
+│   ├── lib/waf/
+│   │   ├── parser.ts                    # SecRule 语法解析（变量/操作符/动作/链式）
+│   │   ├── operators.ts                 # @rx/@pm/@detectSQLi 等操作符与 t: 转换函数
+│   │   ├── engine.ts                    # 变量求值、规则链评估、buildArgs
+│   │   ├── store.ts                     # DB 规则加载 + 15s 编译缓存
+│   │   ├── seed.ts                      # 内置规则集/演示应用种子（SEED_VERSION 版本化重铺）
+│   │   ├── log.ts                       # 访问/拦截日志写入
+│   │   └── types.ts
+│   ├── lib/llm.ts                       # LLMClient 工厂 + sseResponse 工具
+│   └── storage/database/shared/schema.ts# Drizzle 表结构（改动后 coze-coding-ai db upgrade）
+├── DESIGN.md                            # 视觉设计规范（暗色 SOC 风格）
 ```
 
-- 项目文件（如 app 目录、pages 目录、components 等）默认初始化到 `src/` 目录下。
+## 核心机制
+
+- **流量接入**：应用以 slug 接入 → `https://<domain>/gateway/<slug>/<path>` 代理到 `upstream_url`；`{PORT}` 占位符运行时替换为 `DEPLOY_RUN_PORT`。
+- **检测流程**：网关构造 WafRequestContext → `loadCompiledRules`（15s 缓存）→ `evaluateRequest` → 阻断（403 拦截页）/ 检测放行 / 放行，全程写 `waf_logs`。
+- **规则模式**：应用 `mode=protection` 拦截、`detection` 仅记录；规则 `action=block|log`。
+- **RLS**：全部表已启用 RLS（无 anon 策略），仅服务端 service role 访问，禁止前端直连 DB。
 
 ## 包管理规范
 
-**仅允许使用 pnpm** 作为包管理器，**严禁使用 npm 或 yarn**。
-**常用命令**：
-- 安装依赖：`pnpm add <package>`
-- 安装开发依赖：`pnpm add -D <package>`
-- 安装所有依赖：`pnpm install`
-- 移除依赖：`pnpm remove <package>`
+**仅允许使用 pnpm**。安装：`pnpm add <pkg>` / `pnpm add -D <pkg>`。
 
 ## 开发规范
 
 ### 编码规范
 
-- 默认按 TypeScript `strict` 心智写代码；优先复用当前作用域已声明的变量、函数、类型和导入，禁止引用未声明标识符或拼错变量名。
-- 禁止隐式 `any` 和 `as any`；函数参数、返回值、解构项、事件对象、`catch` 错误在使用前应有明确类型或先完成类型收窄，并清理未使用的变量和导入。
+- TypeScript strict；禁止隐式 `any` / `as any`；错误信息统一中文。
+- API 统一返回 `{success, data | error}`（见 `src/lib/api.ts` 的 `ok/fail`）。
+- LLM 功能默认流式：后端 `sseResponse` + 前端 `reader.getReader()` 增量渲染；仅 `generate-rule` 因需 JSON 解析校验使用 `invoke`。
 
-### next.config 配置规范
+### SecRule 子集约束
 
-- 配置的路径不要写死绝对路径，必须使用 path.resolve(__dirname, ...)、import.meta.dirname 或 process.cwd() 动态拼接。
+- 支持变量：ARGS、ARGS_NAMES、REQUEST_URI、REQUEST_FILENAME、REQUEST_METHOD、QUERY_STRING、REQUEST_BODY、REQUEST_HEADERS[:Name]、REQUEST_COOKIES[:Name]、REMOTE_ADDR。
+- 支持操作符：@rx @pm @contains @streq @beginsWith @endsWith @within @gt @ge @lt @eq @detectSQLi @detectXSS @ipMatch 及 `!` 取反；支持 chain、phase、t: 转换（none/lowercase/urlDecode/urlDecodeUni/htmlEntityDecode/removeWhitespace/compressWhitespace）。
+- **陷阱**：pattern 内含 `"` 或 `\` 时必须按 `\\` `\"` 转义写入 SecRule 文本（parser 会反转义），否则规则解析失败被跳过。
 
 ### Hydration 问题防范
 
-1. 严禁在 JSX 渲染逻辑中直接使用 typeof window、Date.now()、Math.random() 等动态数据。**必须使用 'use client' 并配合 useEffect + useState 确保动态内容仅在客户端挂载后渲染**；同时严禁非法 HTML 嵌套（如 <p> 嵌套 <div>）。
-2. **禁止使用 head 标签**，优先使用 metadata，详见文档：https://nextjs.org/docs/app/api-reference/functions/generate-metadata
-   1. 三方 CSS、字体等资源可在 `globals.css` 中顶部通过 `@import` 引入或使用 next/font
-   2. preload, preconnect, dns-prefetch 通过 ReactDOM 的 preload、preconnect、dns-prefetch 方法引入
-   3. json-ld 可阅读 https://nextjs.org/docs/app/guides/json-ld
+- 动态数据（时间、随机 ID）仅在 client + useEffect 后渲染；禁止 head 标签，用 metadata / globals.css @import。
 
-## UI 设计与组件规范 (UI & Styling Standards)
+## 验证
 
-- 模板默认预装核心组件库 `shadcn/ui`，位于`src/components/ui/`目录下
-- Next.js 项目**必须默认**采用 shadcn/ui 组件、风格和规范，**除非用户指定用其他的组件和规范。**
+- 所有检查与接口测试必须经 `test_run` 执行（自动跑 `pnpm lint --quiet` / `pnpm ts-check`）。
+- 关键回归用例：`/gateway/demo/api/products?q=1%27%20OR%20%271%27%3D%271` 应返回 403；`?q=phone` 应返回 200。
