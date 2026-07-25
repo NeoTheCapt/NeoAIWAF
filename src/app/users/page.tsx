@@ -7,6 +7,17 @@ import { useAuth } from "@/lib/auth/client";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Copy, Loader2, UserPlus } from "lucide-react";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Select,
   SelectContent,
@@ -50,6 +61,52 @@ export default function UsersPage() {
   const [loading, setLoading] = useState(true);
   const [forbidden, setForbidden] = useState(false);
   const [disableTarget, setDisableTarget] = useState<UserItem | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [form, setForm] = useState({ email: "", fullName: "", role: "analyst", password: "" });
+  const [generatedPassword, setGeneratedPassword] = useState<{ email: string; password: string } | null>(null);
+
+  const createUser = async () => {
+    if (!form.email.trim()) return;
+    setCreating(true);
+    try {
+      const res = await fetch("/api/admin/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: form.email.trim(),
+          full_name: form.fullName.trim() || undefined,
+          role: form.role,
+          password: form.password || undefined,
+        }),
+      });
+      const json = await res.json();
+      if (!json.success) {
+        toast.error(json.error || t.users.createFailed);
+        return;
+      }
+      setCreateOpen(false);
+      setForm({ email: "", fullName: "", role: "analyst", password: "" });
+      toast.success(t.users.createSuccess);
+      if (json.data.generated_password) {
+        setGeneratedPassword({ email: json.data.user.email, password: json.data.generated_password });
+      }
+      void load();
+    } catch {
+      toast.error(t.users.createFailed);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const copyPassword = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success(t.users.copied);
+    } catch {
+      toast.error(t.users.createFailed);
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -95,7 +152,12 @@ export default function UsersPage() {
   if (forbidden) {
     return (
       <div>
-        <PageHeader title={t.users.title} description={t.users.subtitle} />
+        <PageHeader title={t.users.title} description={t.users.subtitle}>
+        <Button size="sm" onClick={() => setCreateOpen(true)}>
+          <UserPlus className="mr-1.5 h-3.5 w-3.5" />
+          {t.users.createUser}
+        </Button>
+      </PageHeader>
         <div className="rounded-md border border-rose-400/30 bg-rose-400/5 px-4 py-8 text-center font-mono text-[12px] text-rose-400">
           403 — Admin only
         </div>
@@ -230,6 +292,109 @@ export default function UsersPage() {
             >
               {t.users.disable}
             </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* 新建用户 */}
+      <Dialog open={createOpen} onOpenChange={(open) => !creating && setCreateOpen(open)}>
+        <DialogContent className="w-full sm:max-w-[440px]">
+          <DialogHeader>
+            <DialogTitle>{t.users.createTitle}</DialogTitle>
+            <DialogDescription>{t.users.createDesc}</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3 py-1">
+            <div className="grid gap-1.5">
+              <span className="font-mono text-[10.5px] uppercase tracking-wider text-muted-foreground">
+                {t.users.emailLabel} *
+              </span>
+              <Input
+                type="email"
+                value={form.email}
+                onChange={(e) => setForm((f) => ({ ...f, email: e.target.value }))}
+                placeholder="analyst@example.com"
+                className="h-9 bg-background font-mono text-[12.5px]"
+              />
+            </div>
+            <div className="grid gap-1.5">
+              <span className="font-mono text-[10.5px] uppercase tracking-wider text-muted-foreground">
+                {t.users.nameLabel}
+              </span>
+              <Input
+                value={form.fullName}
+                onChange={(e) => setForm((f) => ({ ...f, fullName: e.target.value }))}
+                placeholder="SOC Analyst"
+                className="h-9 bg-background text-[13px]"
+              />
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid gap-1.5">
+                <span className="font-mono text-[10.5px] uppercase tracking-wider text-muted-foreground">
+                  {t.users.roleLabel}
+                </span>
+                <Select
+                  value={form.role}
+                  onValueChange={(v) => setForm((f) => ({ ...f, role: v as "admin" | "analyst" }))}
+                >
+                  <SelectTrigger className="h-9 text-[12.5px]"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="analyst" className="text-[12.5px]">{t.auth.roleAnalyst}</SelectItem>
+                    <SelectItem value="admin" className="text-[12.5px]">{t.auth.roleAdmin}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="grid gap-1.5">
+                <span className="font-mono text-[10.5px] uppercase tracking-wider text-muted-foreground">
+                  {t.users.passwordLabel}
+                </span>
+                <Input
+                  type="text"
+                  value={form.password}
+                  onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
+                  placeholder={t.users.passwordAutoHint}
+                  className="h-9 bg-background font-mono text-[12px]"
+                />
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="ghost" size="sm" onClick={() => setCreateOpen(false)} disabled={creating}>
+              {t.common.cancel}
+            </Button>
+            <Button size="sm" onClick={() => void createUser()} disabled={creating}>
+              {creating ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
+              {t.users.create}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 一次性初始密码展示 */}
+      <AlertDialog open={generatedPassword !== null} onOpenChange={(open) => !open && setGeneratedPassword(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t.users.initialPasswordTitle}</AlertDialogTitle>
+            <AlertDialogDescription>{t.users.initialPasswordDesc}</AlertDialogDescription>
+          </AlertDialogHeader>
+          {generatedPassword && (
+            <div className="flex items-center gap-2 rounded-md border border-phosphor/30 bg-phosphor/5 px-3 py-2.5">
+              <code className="flex-1 break-all font-mono text-[13px] text-phosphor">{generatedPassword.password}</code>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 shrink-0"
+                onClick={() => void copyPassword(generatedPassword.password)}
+              >
+                <Copy className="mr-1.5 h-3.5 w-3.5" />
+                {t.users.copy}
+              </Button>
+            </div>
+          )}
+          {generatedPassword && (
+            <p className="font-mono text-[11.5px] text-muted-foreground">{generatedPassword.email}</p>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogAction onClick={() => setGeneratedPassword(null)}>{t.common.close}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

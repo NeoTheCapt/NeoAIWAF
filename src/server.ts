@@ -63,10 +63,8 @@ app.prepare().then(() => {
     startDemoShopServer();
   }
 
-  // DEV 环境测试账号种子（函数内部强校验 COZE_PROJECT_ENV === 'DEV'，生产环境为 no-op）
-  if (process.env.COZE_PROJECT_ENV === 'DEV') {
-    void import('@/lib/auth/dev-seed').then(m => m.seedDevTestAccounts()).catch(err => {
-      console.warn('[dev-seed] 测试账号种子执行失败:', err instanceof Error ? err.message : err);
-    });
-  }
+  // 认证种子：DEV 注入演示账号；非 DEV 且无用户时创建初始管理员（随机密码打印日志）
+  void import('@/lib/auth/dev-seed').then(m => m.ensureAuthSeed()).catch(err => {
+    console.warn('[auth-seed] 认证种子执行失败:', err instanceof Error ? err.message : err);
+  });
 });

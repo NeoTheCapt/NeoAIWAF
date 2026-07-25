@@ -1,57 +1,102 @@
-import { randomBytes } from "crypto";
+import crypto from "crypto";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 
 /**
- * DEV 环境测试账号种子（强门控：仅 COZE_PROJECT_ENV === 'DEV' 时执行）。
- * - 账号不存在 → 生成一次性强随机密码创建（email_confirm 直过），密码明文仅输出到服务启动日志，不落盘、不进 git
- * - 账号已存在 → 跳过（沿用初始密码）
- * - 非 DEV 环境调用直接拒绝（双重保险）
+ * 初始管理员与 DEV 测试账号种子。
+ *
+ * - 任意环境：若系统内尚无任何用户（user_profiles 为空），创建初始管理员账号，
+ *   密码强随机生成，仅以 WARN 日志打印一次（请登录后立即修改）。
+ * - DEV 环境（COZE_PROJECT_ENV=DEV）：额外确保 dev_admin / dev_user 两个演示账号存在。
+ *
+ * 该流程幂等：账号已存在则跳过，不会重置已有密码。
  */
-export async function seedDevTestAccounts(): Promise<void> {
-  if (process.env.COZE_PROJECT_ENV !== "DEV") {
-    return;
-  }
 
-  const accounts: Array<{ email: string; fullName: string; role: "admin" | "analyst" }> = [
-    { email: "dev_admin@coze.dev", fullName: "Dev Admin", role: "admin" },
-    { email: "dev_user@coze.dev", fullName: "Dev Analyst", role: "analyst" },
-  ];
+function randomPassword(): string {
+  const base = crypto.randomBytes(12).toString("base64url");
+  return `${base}Aa1!`;
+}
 
+async function findAuthUserByEmail(
+  svc: ReturnType<typeof getSupabaseClient>,
+  email: string
+): Promise<{ id: string } | null> {
+  const { data } = await svc.auth.admin.listUsers({ page: 1, perPage: 200 });
+  const found = data?.users?.find((u) => u.email?.toLowerCase() === email.toLowerCase());
+  return found ? { id: found.id } : null;
+}
+
+async function ensureAccount(opts: {
+  email: string;
+  fullName: string;
+  role: "admin" | "analyst";
+}): Promise<{ created: boolean; password?: string }> {
   const svc = getSupabaseClient();
 
-  for (const account of accounts) {
-    try {
-      const { data: profile } = await svc
-        .from("user_profiles")
-        .select("user_id")
-        .eq("email", account.email)
-        .maybeSingle();
-      if (profile) continue; // 已存在，跳过
+  const existing = await findAuthUserByEmail(svc, opts.email);
+  if (existing) {
+    // 确保 profile 存在且角色正确
+    await svc.from("user_profiles").upsert(
+      { user_id: existing.id, email: opts.email, full_name: opts.fullName, role: opts.role },
+      { onConflict: "user_id", ignoreDuplicates: true }
+    );
+    return { created: false };
+  }
 
-      const password = randomBytes(12).toString("base64url") + "Aa1!";
-      const { data, error } = await svc.auth.admin.createUser({
-        email: account.email,
-        password,
-        email_confirm: true,
-        user_metadata: { full_name: account.fullName },
-      });
-      if (error || !data.user) {
-        console.warn(`[dev-seed] 创建测试账号 ${account.email} 失败: ${error?.message ?? "unknown"}`);
-        continue;
+  const password = randomPassword();
+  const { data, error } = await svc.auth.admin.createUser({
+    email: opts.email,
+    password,
+    email_confirm: true,
+    user_metadata: { full_name: opts.fullName },
+  });
+  if (error || !data.user) {
+    console.error(`[auth-seed] 创建账号 ${opts.email} 失败: ${error?.message ?? "未知错误"}`);
+    return { created: false };
+  }
+  await svc.from("user_profiles").insert({
+    user_id: data.user.id,
+    email: opts.email,
+    full_name: opts.fullName,
+    role: opts.role,
+  });
+  return { created: true, password };
+}
+
+export async function ensureAuthSeed(): Promise<void> {
+  try {
+    const svc = getSupabaseClient();
+    const isDev = process.env.COZE_PROJECT_ENV === "DEV";
+
+    if (isDev) {
+      const admin = await ensureAccount({ email: "dev_admin@coze.dev", fullName: "Dev Admin", role: "admin" });
+      if (admin.created) {
+        console.warn(`[DEV] 测试账号已创建 dev_admin@coze.dev (admin)，初始密码: ${admin.password} —— 请尽快登录后修改`);
       }
-
-      await svc.from("user_profiles").insert({
-        user_id: data.user.id,
-        email: account.email,
-        full_name: account.fullName,
-        role: account.role,
-        status: "active",
-      });
-
-      // 一次性明文仅输出到启动日志（不写文件、不进 git）
-      console.log(`[dev-seed] DEV 测试账号已创建: ${account.email} (${account.role}) 初始密码: ${password} —— 请首次登录后尽快修改`);
-    } catch (err) {
-      console.warn(`[dev-seed] 测试账号 ${account.email} 处理异常:`, err instanceof Error ? err.message : err);
+      const analyst = await ensureAccount({ email: "dev_user@coze.dev", fullName: "Dev Analyst", role: "analyst" });
+      if (analyst.created) {
+        console.warn(`[DEV] 测试账号已创建 dev_user@coze.dev (analyst)，初始密码: ${analyst.password} —— 请尽快登录后修改`);
+      }
+      return;
     }
+
+    // 非 DEV：系统无任何用户时创建初始管理员（注册已关闭，这是进入系统的唯一入口）
+    const { count } = await svc
+      .from("user_profiles")
+      .select("user_id", { count: "exact", head: true });
+    if ((count ?? 0) > 0) return;
+
+    const initial = await ensureAccount({
+      email: "admin@neoaiwaf.local",
+      fullName: "Administrator",
+      role: "admin",
+    });
+    if (initial.created) {
+      console.warn("============================================================");
+      console.warn(`[初始管理员] admin@neoaiwaf.local 初始密码: ${initial.password}`);
+      console.warn("[初始管理员] 此密码仅显示一次，请立即登录并修改密码！");
+      console.warn("============================================================");
+    }
+  } catch (err) {
+    console.error(`[auth-seed] 初始化失败: ${err instanceof Error ? err.message : String(err)}`);
   }
 }

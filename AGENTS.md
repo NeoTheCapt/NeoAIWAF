@@ -76,13 +76,13 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 
 ## 认证与用户体系（T2 角色分级）
 
-- **方案**：Supabase Auth（邮箱+密码，`external_email_enabled=true`）+ 业务侧 `user_profiles`（role=admin/analyst、status=active/disabled、last_login_at）+ `security_logs`（认证与账号管理审计）。
+- **方案**：Supabase Auth（邮箱+密码，`external_email_enabled=true`、**`disable_signup=true` 注册已关闭**）+ 业务侧 `user_profiles`（role=admin/analyst、status=active/disabled、last_login_at）+ `security_logs`（认证与账号管理审计）。
 - **登录态**：前端 Supabase session（`sb-*-auth-token` localStorage 键）的 access_token 放 `x-session` header；`src/lib/auth/client.tsx` AuthProvider 全局 fetch 拦截自动注入并对 `/api/` 的 401 跳 `/login`。
-- **API 鉴权**：`src/middleware.ts`（**nodejs runtime**）统一拦截 `/api/*`——公开路径仅 `/api/supabase-config`、`/api/auth/*`；其余经 `guard.ts resolveAuth` 验证 token+profile（15s 内存缓存），无效返回 401。`/api/admin/*` 路由内 `requireAdmin` 二次校验（403）。
-- **会话同步**：`POST /api/auth/session` 验证 token → upsert user_profiles（首个用户自动 admin，记 register）→ 记 login_success → 返回 profile；status=disabled 返回 403。
-- **用户管理**：`GET /api/admin/users`、`PATCH /api/admin/users/[id]`（role/status，禁止操作自己，操作记 security_logs）；`GET /api/admin/security-logs`（event/q/分页）。前端 `/users`、`/security-logs` 页（导航仅 admin 可见）。
-- **DEV 测试账号**：`dev-seed.ts` 仅 `COZE_PROJECT_ENV=DEV` 时启动创建 dev_admin@coze.dev(admin)/dev_user@coze.dev(analyst)，随机密码打印在 app.log；PROD 不启用。
-- **登录页**：`/login`（Tabs 登录/注册，icon 取 auth 配置 icon_url）；AppShell 对 `/login` 直通渲染，其余页面守卫（无会话跳 /login）。
+- **API 鉴权**：`src/proxy.ts`（Next 16 proxy 约定，导出 `proxy` 函数，**nodejs runtime**）统一拦截 `/api/*`——公开路径仅 `/api/supabase-config`、`/api/auth/*`；其余经 `guard.ts resolveAuth` 验证 token+profile（15s 内存缓存），无效返回 401。`/api/admin/*` 路由内 `requireAdmin` 二次校验（403）。
+- **会话同步**：`POST /api/auth/session` 验证 token → upsert user_profiles → 记 login_success → 返回 profile；status=disabled 返回 403。
+- **初始管理员**：`src/lib/auth/dev-seed.ts` 的 `ensureAuthAccounts` 启动时执行——无任何用户时创建初始管理员（DEV 用 dev_admin@coze.dev、PROD 用 admin@neoaiwaf.local），**密码强随机生成仅打印一次到 app.log**；DEV 环境另建 dev_user@coze.dev(analyst) 测试账号。
+- **用户管理**（注册关闭的唯一入人口）：`POST /api/admin/users`（email/full_name/role，密码留空自动生成一次性随机密码随响应返回，记 user_create）、`GET`、`PATCH /[id]`（role/status，禁止操作自己）；`GET /api/admin/security-logs`（event/q/分页）。前端 `/users`（含新建用户对话框+一次性密码展示）、`/security-logs` 页（导航仅 admin 可见）。
+- **登录页**：`/login`（仅登录表单、Shield 品牌图标、右上角语言切换）；AppShell 对 `/login` 直通渲染，其余页面守卫（无会话跳 /login）。
 
 ## AI 工具体系（chat 助手）
 

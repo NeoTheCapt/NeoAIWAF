@@ -1,197 +1,153 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Shield, Mail, Lock, Loader2 } from "lucide-react";
-import { getSupabaseBrowserClientWithRetry } from "@/lib/supabase-browser";
-import { useI18n } from "@/lib/i18n";
+import { Shield, LogIn } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Label } from "@/components/ui/label";
+import { useAuth } from "@/lib/auth/client";
+import { getSupabaseBrowserClientAsync } from "@/lib/supabase-browser";
+import { useI18n } from "@/lib/i18n";
+import { cn } from "@/lib/utils";
 
-const APP_ICON_URL =
-  "https://coze-coding-project.tos.coze.site/coze_storage_7597611716546318372/image/generate_image_48f5f124-9070-4502-a1ff-b7227f28f357.jpeg?sign=1802971761-b4d7bf66b1-0-c24eb0dcbcd5942b974cbe4b1e3eac69aefee2e2a28370d52dd995e14e31cc49";
+const APP_NAME = "AI WAF安全平台";
+
+function LoginLangSwitch() {
+  const { lang, setLang, t } = useI18n();
+  return (
+    <div
+      role="group"
+      aria-label={t.nav.language}
+      className="grid grid-cols-2 gap-1 rounded-md border border-line bg-raised/60 p-1"
+    >
+      {(["zh-CN", "en-US"] as const).map((l) => (
+        <button
+          key={l}
+          type="button"
+          onClick={() => setLang(l)}
+          className={cn(
+            "rounded px-3 py-1 text-[11px] font-medium transition-colors duration-150",
+            lang === l ? "bg-phosphor/15 text-phosphor" : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          {l === "zh-CN" ? "中文" : "EN"}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 export default function LoginPage() {
-  const { t } = useI18n();
   const router = useRouter();
+  const { profile, refreshProfile } = useAuth();
+  const { t } = useI18n();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [fullName, setFullName] = useState("");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const reportLoginFailed = (targetEmail: string, detail: string) => {
-    void fetch("/api/auth/event", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ event: "login_failed", email: targetEmail, detail }),
-    }).catch(() => undefined);
-  };
+  // 已登录则直接进入平台
+  useEffect(() => {
+    if (profile) router.replace("/");
+  }, [profile, router]);
 
-  const handleSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const onLogin = async () => {
+    if (!email || !password || loading) return;
     setLoading(true);
-    setError(null);
+    setErrorMsg(null);
     try {
-      const supabase = await getSupabaseBrowserClientWithRetry();
-      const { error: signInError } = await supabase.auth.signInWithPassword({ email, password });
-      if (signInError) {
-        reportLoginFailed(email, signInError.message);
-        setError(t.auth.loginFailed);
+      const client = await getSupabaseBrowserClientAsync();
+      const { error } = await client.auth.signInWithPassword({ email, password });
+      if (error) {
+        void fetch("/api/auth/event", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ event: "login_failed", email }),
+        }).catch(() => undefined);
+        setErrorMsg(t.auth.loginFailed);
         return;
       }
+      await refreshProfile();
       router.replace("/");
-    } catch {
-      setError(t.auth.loginFailed);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleSignUp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    setError(null);
-    setNotice(null);
-    if (password.length < 6) {
-      setError(t.auth.passwordTooShort);
-      setLoading(false);
-      return;
-    }
-    try {
-      const supabase = await getSupabaseBrowserClientWithRetry();
-      const { data, error: signUpError } = await supabase.auth.signUp({
-        email,
-        password,
-        options: { data: { full_name: fullName || undefined } },
-      });
-      if (signUpError) {
-        setError(signUpError.message);
-        return;
-      }
-      if (data.session) {
-        // 邮箱验证已关闭（auto confirm）→ 直接登录成功
-        router.replace("/");
-        return;
-      }
-      setNotice(t.auth.registerCheckEmail);
-    } catch {
-      setError(t.auth.registerFailed);
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="grid-texture flex min-h-screen items-center justify-center bg-background px-4">
+    <div className="relative flex min-h-screen items-center justify-center bg-background grid-texture px-4">
+      {/* 右上角语言切换 */}
+      <div className="absolute right-4 top-4">
+        <LoginLangSwitch />
+      </div>
+
       <div className="w-full max-w-sm">
-        {/* 品牌区 */}
-        <div className="mb-6 flex flex-col items-center gap-3">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={APP_ICON_URL}
-            alt="NeoAIWAF"
-            className="h-14 w-14 rounded-lg border border-phosphor/30 object-cover"
-          />
-          <div className="text-center">
-            <div className="text-[17px] font-semibold tracking-wide text-foreground">NEOAIWAF</div>
-            <div className="mt-0.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-              {t.auth.consoleTagline}
-            </div>
+        <div className="mb-8 flex flex-col items-center text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-lg border border-phosphor/30 bg-phosphor/10">
+            <Shield className="h-6 w-6 text-phosphor" strokeWidth={1.8} />
           </div>
+          <h1 className="mt-4 text-lg font-semibold tracking-wide text-foreground">
+            NeoAIWAF
+          </h1>
+          <p className="mt-1 text-[11px] font-mono uppercase tracking-[0.2em] text-muted-foreground">
+            {APP_NAME} · {t.auth.consoleTagline}
+          </p>
         </div>
 
-        <div className="rounded-lg border border-sidebar-border bg-card/80 p-5">
-          <Tabs defaultValue="signin" className="w-full">
-            <TabsList className="mb-4 grid w-full grid-cols-2">
-              <TabsTrigger value="signin">{t.auth.signInTab}</TabsTrigger>
-              <TabsTrigger value="signup">{t.auth.signUpTab}</TabsTrigger>
-            </TabsList>
-
-            <TabsContent value="signin">
-              <form onSubmit={handleSignIn} className="space-y-3">
-                <div className="relative">
-                  <Mail className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <Input
-                    type="email"
-                    required
-                    autoComplete="email"
-                    placeholder={t.auth.emailPlaceholder}
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    className="pl-8"
-                  />
-                </div>
-                <div className="relative">
-                  <Lock className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <Input
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    placeholder={t.auth.passwordPlaceholder}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="pl-8"
-                  />
-                </div>
-                {error && <div className="font-mono text-[11px] text-rose-400">{error}</div>}
-                <Button type="submit" disabled={loading} className="w-full">
-                  {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {t.auth.signInButton}
-                </Button>
-              </form>
-            </TabsContent>
-
-            <TabsContent value="signup">
-              <form onSubmit={handleSignUp} className="space-y-3">
-                <Input
-                  type="text"
-                  autoComplete="name"
-                  placeholder={t.auth.fullNamePlaceholder}
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                />
-                <div className="relative">
-                  <Mail className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <Input
-                    type="email"
-                    required
-                    autoComplete="email"
-                    placeholder={t.auth.emailPlaceholder}
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    className="pl-8"
-                  />
-                </div>
-                <div className="relative">
-                  <Lock className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <Input
-                    type="password"
-                    required
-                    autoComplete="new-password"
-                    placeholder={t.auth.newPasswordPlaceholder}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="pl-8"
-                  />
-                </div>
-                {error && <div className="font-mono text-[11px] text-rose-400">{error}</div>}
-                {notice && <div className="font-mono text-[11px] text-phosphor">{notice}</div>}
-                <Button type="submit" disabled={loading} className="w-full">
-                  {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {t.auth.signUpButton}
-                </Button>
-              </form>
-            </TabsContent>
-          </Tabs>
+        <div className="rounded-lg border border-line bg-panel p-6">
+          <form
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void onLogin();
+            }}
+          >
+            <div className="space-y-1.5">
+              <Label htmlFor="login-email" className="text-xs text-muted-foreground">
+                {t.auth.email}
+              </Label>
+              <Input
+                id="login-email"
+                type="email"
+                autoComplete="email"
+                placeholder={t.auth.emailPlaceholder}
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="border-line bg-raised font-mono text-[12.5px]"
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="login-password" className="text-xs text-muted-foreground">
+                {t.auth.password}
+              </Label>
+              <Input
+                id="login-password"
+                type="password"
+                autoComplete="current-password"
+                placeholder={t.auth.passwordPlaceholder}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="border-line bg-raised font-mono text-[12.5px]"
+                required
+              />
+            </div>
+            {errorMsg ? <p className="text-xs text-signal-red">{errorMsg}</p> : null}
+            <Button
+              type="submit"
+              disabled={loading || !email || !password}
+              className="w-full bg-phosphor font-medium text-[#06251f] hover:bg-phosphor/90"
+            >
+              <LogIn className="mr-1.5 h-3.5 w-3.5" />
+              {loading ? t.common.loading : t.auth.signInButton}
+            </Button>
+          </form>
         </div>
 
-        <div className="mt-4 flex items-center justify-center gap-2 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-          <Shield className="h-3 w-3 text-phosphor" />
+        <p className="mt-5 text-center text-[10.5px] font-mono uppercase tracking-widest text-muted-foreground/60">
           {t.auth.secureFooter}
-        </div>
+        </p>
       </div>
     </div>
   );

@@ -5,6 +5,7 @@ export type SecurityEvent =
   | "login_failed"
   | "logout"
   | "register"
+  | "user_create"
   | "user_role_change"
   | "user_status_change";
 
