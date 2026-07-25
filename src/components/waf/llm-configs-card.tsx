@@ -219,8 +219,8 @@ export function LLMConfigsCard() {
 
   return (
     <Card className="border-border bg-card">
-      <CardHeader className="flex flex-row items-start justify-between space-y-0">
-        <div>
+      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+        <div className="min-w-0 flex-1 basis-52">
           <CardTitle className="text-[14px]">AI 模型配置</CardTitle>
           <CardDescription className="text-[12px]">
             配置自定义大模型接口（OpenAI 兼容 / Anthropic），启用后 AI 助手、规则生成、审计统一走默认配置；未配置时使用平台内置模型
@@ -241,9 +241,9 @@ export function LLMConfigsCard() {
         {(configs ?? []).map((cfg) => (
           <div
             key={cfg.id}
-            className="flex items-center gap-3 border border-border/70 bg-raised/40 px-3 py-2.5"
+            className="flex flex-wrap items-center gap-x-3 gap-y-2 border border-border/70 bg-raised/40 px-3 py-2.5"
           >
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-1 basis-52">
               <div className="flex items-center gap-2">
                 <span className="truncate text-[13px] font-medium text-foreground">{cfg.name}</span>
                 <Badge variant="outline" className="border-phosphor/40 font-mono text-[10px] text-phosphor">
@@ -316,7 +316,7 @@ export function LLMConfigsCard() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label className="text-[12.5px]">配置名称</Label>
                 <Input
@@ -361,7 +361,7 @@ export function LLMConfigsCard() {
                 className="h-8 border-input bg-raised font-mono text-[12.5px]"
               />
             </div>
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="space-y-1.5">
                 <Label className="text-[12.5px]">模型</Label>
                 <Input

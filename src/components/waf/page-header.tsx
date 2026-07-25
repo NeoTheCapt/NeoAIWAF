@@ -12,8 +12,8 @@ export function PageHeader({
   className?: string;
 }) {
   return (
-    <div className={cn("mb-5 flex items-start justify-between gap-4", className)}>
-      <div>
+    <div className={cn("mb-5 flex flex-wrap items-start justify-between gap-3", className)}>
+      <div className="min-w-0">
         <h1 className="text-[19px] font-semibold tracking-wide text-foreground">{title}</h1>
         {description && (
           <p className="mt-1 text-[12.5px] text-muted-foreground">{description}</p>

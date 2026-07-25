@@ -487,7 +487,8 @@ export default function RulesPage() {
                 该规则集下暂无匹配规则
               </div>
             ) : (
-              <table className="w-full text-left">
+              <div className="overflow-x-auto">
+              <table className="w-full min-w-[760px] text-left">
                 <thead>
                   <tr className="border-y border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
                     <th className="px-5 py-2 font-medium">ID</th>
@@ -559,6 +560,7 @@ export default function RulesPage() {
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
           </CardContent>
         </Card>
@@ -934,8 +936,8 @@ function RuleTestDialog({
               className="border-input bg-raised font-mono text-[12px]"
             />
           </div>
-          <div className="grid grid-cols-6 gap-2">
-            <div className="col-span-1 space-y-1.5">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-6">
+            <div className="space-y-1.5 sm:col-span-1">
               <Label className="text-[12px] text-muted-foreground">方法</Label>
               <Select value={method} onValueChange={setMethod}>
                 <SelectTrigger className="border-input bg-raised font-mono text-[12px]">
@@ -950,7 +952,7 @@ function RuleTestDialog({
                 </SelectContent>
               </Select>
             </div>
-            <div className="col-span-3 space-y-1.5">
+            <div className="space-y-1.5 sm:col-span-3">
               <Label className="text-[12px] text-muted-foreground">请求 URI</Label>
               <Input
                 value={uri}
@@ -958,7 +960,7 @@ function RuleTestDialog({
                 className="border-input bg-raised font-mono text-[12px]"
               />
             </div>
-            <div className="col-span-2 space-y-1.5">
+            <div className="space-y-1.5 sm:col-span-2">
               <Label className="text-[12px] text-muted-foreground">User-Agent</Label>
               <Input
                 value={headerUA}

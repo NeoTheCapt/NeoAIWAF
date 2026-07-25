@@ -188,7 +188,7 @@ function LogsPageInner() {
       {/* 过滤栏 */}
       <Card className="mb-4 border-border bg-card">
         <CardContent className="flex flex-wrap items-center gap-2 px-4 py-3">
-          <div className="relative">
+          <div className="relative w-full sm:w-auto">
             <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={filters.q}
@@ -197,7 +197,7 @@ function LogsPageInner() {
                 setFilters({ ...filters, q: e.target.value });
               }}
               placeholder="搜索 URI"
-              className="h-8 w-52 border-input bg-raised pl-8 text-[12.5px]"
+              className="h-8 w-full border-input bg-raised pl-8 text-[12.5px] sm:w-52"
             />
           </div>
           <Select
@@ -316,7 +316,8 @@ function LogsPageInner() {
             </div>
           ) : (
             <>
-              <table className="w-full text-left">
+              <div className="overflow-x-auto">
+              <table className="w-full min-w-[860px] text-left">
                 <thead>
                   <tr className="border-b border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
                     <th className="px-5 py-2.5 font-medium">时间</th>
@@ -389,6 +390,7 @@ function LogsPageInner() {
                   ))}
                 </tbody>
               </table>
+              </div>
               <div className="flex items-center justify-between px-5 py-3">
                 <span className="font-mono text-[11.5px] text-muted-foreground">
                   共 {total} 条 · 第 {page}/{totalPages} 页
@@ -421,7 +423,7 @@ function LogsPageInner() {
 
       {/* 详情抽屉 */}
       <Sheet open={!!detail} onOpenChange={(v) => !v && setDetail(null)}>
-        <SheetContent className="w-[520px] overflow-y-auto border-l border-border bg-card sm:max-w-[520px]">
+        <SheetContent className="w-full overflow-y-auto border-l border-border bg-card sm:w-[520px] sm:max-w-[520px]">
           <SheetHeader>
             <SheetTitle className="text-[15px]">请求详情</SheetTitle>
           </SheetHeader>

@@ -279,7 +279,7 @@ function ChatPageInner() {
   }
 
   return (
-    <div className="flex h-[calc(100vh-40px)] flex-col">
+    <div className="flex h-[calc(100vh-88px)] flex-col lg:h-[calc(100vh-40px)]">
       <PageHeader
         title="AI 安全助手"
         description="查询日志与统计 · 直接修改规则/应用/设置（写操作需确认，支持回滚） · 流式输出"

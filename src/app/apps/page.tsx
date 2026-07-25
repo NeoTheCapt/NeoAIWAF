@@ -243,7 +243,8 @@ export default function AppsPage() {
               尚未接入任何应用，点击右上角「接入应用」开始
             </div>
           ) : (
-            <table className="w-full text-left">
+            <div className="overflow-x-auto">
+            <table className="w-full min-w-[820px] text-left">
               <thead>
                 <tr className="border-b border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
                   <th className="px-5 py-2.5 font-medium">应用</th>
@@ -352,6 +353,7 @@ export default function AppsPage() {
                 })}
               </tbody>
             </table>
+            </div>
           )}
         </CardContent>
       </Card>
@@ -365,7 +367,7 @@ export default function AppsPage() {
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-1">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label className="text-[12px] text-muted-foreground">应用名称</Label>
                 <Input
@@ -409,7 +411,7 @@ export default function AppsPage() {
                 className="border-input bg-raised font-mono text-[13px]"
               />
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label className="text-[12px] text-muted-foreground">防护模式</Label>
                 <Select

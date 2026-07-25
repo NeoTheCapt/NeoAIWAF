@@ -324,7 +324,8 @@ export default function DashboardPage() {
             ) : data.recent_events.length === 0 ? (
               <EmptyHint text="暂无安全事件，可通过「应用接入」页的 WAF 网关地址发起测试请求验证拦截" />
             ) : (
-              <table className="w-full text-left">
+              <div className="overflow-x-auto">
+              <table className="w-full min-w-[640px] text-left">
                 <thead>
                   <tr className="border-y border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
                     <th className="px-6 py-2 font-medium">时间</th>
@@ -361,6 +362,7 @@ export default function DashboardPage() {
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
           </CardContent>
         </Card>
