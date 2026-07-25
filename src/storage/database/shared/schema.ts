@@ -31,6 +31,24 @@ export const protectedApps = pgTable(
     enabled: boolean("enabled").notNull().default(true),
     mode: varchar("mode", { length: 16 }).notNull().default("protection"), // protection | detection
     ruleSetId: varchar("rule_set_id", { length: 36 }),
+    // ---- 网关配置 ----
+    /** 真实 IP 来源：remote(直连) | x-forwarded-for | x-real-ip | custom(自定义头) */
+    realIpHeader: varchar("real_ip_header", { length: 32 }).notNull().default("remote"),
+    /** real_ip_header=custom 时的自定义头名（如 cf-connecting-ip） */
+    realIpCustomHeader: varchar("real_ip_custom_header", { length: 64 }),
+    /** 是否透传 WebSocket（Upgrade 隧道） */
+    wsEnabled: boolean("ws_enabled").notNull().default(false),
+    /** Host 头改写：origin(透传) | upstream(上游地址) | custom(自定义) */
+    hostMode: varchar("host_mode", { length: 16 }).notNull().default("origin"),
+    customHost: varchar("custom_host", { length: 255 }),
+    /** 上游超时（秒） */
+    upstreamTimeoutSec: integer("upstream_timeout_sec").notNull().default(30),
+    /** 检测请求体上限（KB） */
+    maxBodyKb: integer("max_body_kb").notNull().default(1024),
+    /** 应用级 HTTPS（按域名 SNI 选择证书，需网关启用 TLS） */
+    tlsEnabled: boolean("tls_enabled").notNull().default(false),
+    tlsCert: text("tls_cert"),
+    tlsKey: text("tls_key"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },

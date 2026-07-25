@@ -6,6 +6,9 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from "http";
 import { createServer as createHttpsServer, type ServerOptions as HttpsServerOptions } from "https";
+import { connect as netConnect } from "net";
+import { connect as tlsConnect, createSecureContext } from "tls";
+import type { Duplex } from "stream";
 import { Readable } from "stream";
 import { ensureSeed } from "@/lib/waf/seed";
 import {
@@ -38,7 +41,50 @@ const HOP_BY_HOP = new Set([
   "content-length",
 ]);
 
-const MAX_BODY_BYTES = 1024 * 1024; // 1MB
+const MAX_BODY_BYTES = 1024 * 1024; // 1MB（inspect 兜底上限；应用级上限 max_body_kb 优先生效）
+
+/**
+ * 按应用配置解析真实客户端 IP：
+ *  - remote：直连 socket 地址
+ *  - x-forwarded-for / x-real-ip：对应标准头（XFF 取第一个）
+ *  - custom：应用指定的自定义头（如 CF-Connecting-IP）
+ * 取值缺失时回退到直连地址。
+ */
+function resolveClientIp(
+  app: ProtectedApp | undefined,
+  headers: Record<string, string>,
+  socketIp: string,
+): string {
+  const source = app?.real_ip_header ?? "remote";
+  let value = "";
+  if (source === "x-forwarded-for") {
+    value = (headers["x-forwarded-for"] ?? "").split(",")[0]?.trim() ?? "";
+  } else if (source === "x-real-ip") {
+    value = (headers["x-real-ip"] ?? "").trim();
+  } else if (source === "custom" && app?.real_ip_custom_header) {
+    value = (headers[app.real_ip_custom_header.toLowerCase()] ?? "").split(",")[0]?.trim() ?? "";
+  }
+  return value || socketIp;
+}
+
+/** 按应用配置改写发往上游的 Host 头：origin 透传 / upstream 用上游地址 / custom 自定义 */
+function resolveUpstreamHost(app: ProtectedApp, clientHost: string, upstreamHost: string): string {
+  if (app.host_mode === "custom" && app.custom_host) return app.custom_host;
+  if (app.host_mode === "origin" && clientHost) return clientHost;
+  return upstreamHost;
+}
+
+/** 应用检测体上限（字节），非法值回退 1MB */
+function appBodyLimit(app: ProtectedApp | undefined): number {
+  const kb = app?.max_body_kb;
+  return kb && kb > 0 ? kb * 1024 : MAX_BODY_BYTES;
+}
+
+/** 应用上游超时（毫秒），非法值回退 30s */
+function appTimeoutMs(app: ProtectedApp | undefined): number {
+  const sec = app?.upstream_timeout_sec;
+  return sec && sec > 0 ? sec * 1000 : 30_000;
+}
 
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
   const payload = JSON.stringify(data);
@@ -221,12 +267,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   for (const [key, value] of Object.entries(req.headers)) {
     if (typeof value === "string") headers[key.toLowerCase()] = value;
   }
-  const clientIp =
-    (headers["x-forwarded-for"] ?? "").split(",")[0].trim() ||
-    req.socket.remoteAddress ||
-    "127.0.0.1";
+  const clientIp = resolveClientIp(app, headers, req.socket.remoteAddress || "127.0.0.1");
   const userAgent = headers["user-agent"] ?? "";
-  const bodyText = await readBody(req);
+  const bodyText = await readBody(req, appBodyLimit(app));
 
   const wafCtx = buildWafContext({ method, restPath, queryString, headers, bodyText, clientIp });
 
@@ -269,15 +312,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   for (const [key, value] of Object.entries(headers)) {
     if (!HOP_BY_HOP.has(key)) forwardHeaders.set(key, value);
   }
-  forwardHeaders.set("host", new URL(upstreamBase).host);
+  forwardHeaders.set("host", resolveUpstreamHost(app, req.headers.host ?? "", new URL(upstreamBase).host));
   forwardHeaders.set("x-forwarded-for", clientIp);
+  forwardHeaders.set("x-real-ip", clientIp);
   forwardHeaders.set("x-forwarded-proto", url.protocol.replace(":", ""));
   forwardHeaders.set("x-waf-request-id", requestId);
 
   let upstreamResponse: Response;
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30_000);
+    const timeout = setTimeout(() => controller.abort(), appTimeoutMs(app));
     upstreamResponse = await fetch(upstreamUrl, {
       method,
       headers: forwardHeaders,
@@ -394,8 +438,6 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
   }
   const clientIp = String(payload.client_ip ?? "") || "127.0.0.1";
   const userAgent = headers["user-agent"] ?? "";
-  const bodyText = typeof payload.body === "string" ? payload.body.slice(0, MAX_BODY_BYTES) : "";
-
   const route = await resolveRouteFromParts(hostHeader, url.pathname);
   if (!route) {
     sendJson(res, 200, { decision: "no_route", request_id: requestId, status: 404 });
@@ -406,6 +448,8 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
     sendJson(res, 200, { decision: "unavailable", request_id: requestId, status: 503, app: { name: app.name } });
     return;
   }
+
+  const bodyText = typeof payload.body === "string" ? payload.body.slice(0, appBodyLimit(app)) : "";
 
   const restPath = route.prefix ? url.pathname.slice(route.prefix.length) || "/" : url.pathname;
   const wafCtx = buildWafContext({ method, restPath, queryString, headers, bodyText, clientIp });
@@ -492,6 +536,62 @@ export interface GatewayStartOptions {
   redirectHttp?: boolean;
 }
 
+/**
+ * WebSocket 隧道：仅当目标应用开启 ws_enabled 时转发 Upgrade 流量，
+ * 按应用 Host 改写策略重写 Host 头，剥离 slug 前缀后双向透传。
+ */
+async function handleUpgrade(
+  req: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+): Promise<void> {
+  try {
+    const hostHeader = req.headers.host ?? "";
+    const url = new URL(req.url ?? "/", "http://internal");
+    const route = await resolveRouteFromParts(hostHeader, url.pathname);
+    if (!route || !route.app.enabled || !route.app.ws_enabled) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const app = route.app;
+    const upstream = new URL(app.upstream_url);
+    const isTls = upstream.protocol === "https:";
+    const port = Number(upstream.port) || (isTls ? 443 : 80);
+    let path = req.url ?? "/";
+    if (route.prefix && path.startsWith(route.prefix)) {
+      path = path.slice(route.prefix.length) || "/";
+    }
+    const upstreamSocket = isTls
+      ? tlsConnect({ host: upstream.hostname, port, servername: upstream.hostname })
+      : netConnect({ host: upstream.hostname, port });
+    upstreamSocket.on("connect", () => {
+      const lines = [`${req.method ?? "GET"} ${path} HTTP/${req.httpVersion}`];
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (key.toLowerCase() === "host") continue;
+        if (Array.isArray(value)) {
+          for (const item of value) lines.push(`${key}: ${item}`);
+        } else if (value) {
+          lines.push(`${key}: ${value}`);
+        }
+      }
+      lines.push(`Host: ${resolveUpstreamHost(app, hostHeader, upstream.host)}`);
+      lines.push("", "");
+      upstreamSocket.write(lines.join("\r\n"));
+      if (head?.length) upstreamSocket.write(head);
+      socket.pipe(upstreamSocket).pipe(socket);
+    });
+    const destroyBoth = () => {
+      socket.destroy();
+      upstreamSocket.destroy();
+    };
+    socket.on("error", destroyBoth);
+    upstreamSocket.on("error", destroyBoth);
+  } catch {
+    socket.destroy();
+  }
+}
+
 function requestListener(redirectHttp: boolean, tlsPort: number, tlsEnabled: boolean) {
   return (req: IncomingMessage, res: ServerResponse) => {
     // 可选：HTTP -> HTTPS 跳转（内部端点除外）
@@ -532,6 +632,9 @@ export function startGatewayServer(
   server.on("error", (err) => {
     console.error("[waf-gateway] 服务错误:", err);
   });
+  server.on("upgrade", (req, socket, head) => {
+    handleUpgrade(req, socket, head).catch(() => socket.destroy());
+  });
   server.listen(port, () => {
     console.log(`[waf-gateway] NeoAIWAF 网关已启动: http://0.0.0.0:${port}`);
   });
@@ -541,10 +644,26 @@ export function startGatewayServer(
       cert: options.tls.cert,
       key: options.tls.key,
       ca: options.tls.ca,
+      // 应用级证书：按 SNI 域名优先选用应用配置的证书，未命中回退全局证书
+      SNICallback: (servername, cb) => {
+        loadAppDirectory()
+          .then((dir) => {
+            const app = dir.byDomain.get(servername.toLowerCase());
+            if (app?.tls_enabled && app.tls_cert && app.tls_key) {
+              cb(null, createSecureContext({ cert: app.tls_cert, key: app.tls_key }));
+              return;
+            }
+            cb(null);
+          })
+          .catch(() => cb(null));
+      },
     };
     const httpsServer = createHttpsServer(httpsOptions, listener);
     httpsServer.on("error", (err) => {
       console.error("[waf-gateway] HTTPS 服务错误:", err);
+    });
+    httpsServer.on("upgrade", (req, socket, head) => {
+      handleUpgrade(req, socket, head).catch(() => socket.destroy());
     });
     httpsServer.listen(tlsPort, () => {
       console.log(`[waf-gateway] NeoAIWAF 网关 HTTPS 已启动: https://0.0.0.0:${tlsPort}`);

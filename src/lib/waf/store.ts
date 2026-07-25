@@ -115,7 +115,9 @@ export async function loadAppDirectory(): Promise<AppDirectory> {
   const client = getSupabaseClient();
   const { data, error } = await client
     .from("protected_apps")
-    .select("id, name, slug, domain, upstream_url, enabled, mode, rule_set_id")
+    .select(
+      "id, name, slug, domain, upstream_url, enabled, mode, rule_set_id, real_ip_header, real_ip_custom_header, ws_enabled, host_mode, custom_host, upstream_timeout_sec, max_body_kb, tls_enabled, tls_cert, tls_key",
+    )
     .limit(500);
   if (error) throw new Error(`加载应用目录失败: ${error.message}`);
 

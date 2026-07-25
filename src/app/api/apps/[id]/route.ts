@@ -4,6 +4,7 @@ import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
 import { triggerGatewayReload } from "@/lib/waf/reload";
+import { serializeApp, validateGatewayConfig } from "../serialize";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -28,7 +29,7 @@ export async function GET(_request: NextRequest, ctx: Ctx) {
         .maybeSingle();
       ruleSetName = (rs?.name as string | undefined) ?? null;
     }
-    return ok({ ...row, rule_set_name: ruleSetName });
+    return ok({ ...serializeApp(row), rule_set_name: ruleSetName });
   } catch (e) {
     return fail(e instanceof Error ? e.message : "查询失败", 500);
   }
@@ -46,6 +47,16 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
       "enabled",
       "mode",
       "rule_set_id",
+      "real_ip_header",
+      "real_ip_custom_header",
+      "ws_enabled",
+      "host_mode",
+      "custom_host",
+      "upstream_timeout_sec",
+      "max_body_kb",
+      "tls_enabled",
+      "tls_cert",
+      "tls_key",
     ] as const;
     const patch: Record<string, unknown> = {};
     for (const key of allowed) {
@@ -60,6 +71,16 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
     if (typeof patch.domain === "string") {
       patch.domain = patch.domain.trim().toLowerCase() || null;
     }
+    const configError = validateGatewayConfig(patch);
+    if (configError) return fail(configError);
+    // 证书/私钥留空表示保持不变
+    if (typeof patch.tls_key === "string" && patch.tls_key.trim() === "") delete patch.tls_key;
+    if (typeof patch.tls_cert === "string" && patch.tls_cert.trim() === "") delete patch.tls_cert;
+    // 关闭 HTTPS 时清空证书
+    if (patch.tls_enabled === false) {
+      patch.tls_cert = null;
+      patch.tls_key = null;
+    }
     if (Object.keys(patch).length === 0) return fail("没有可更新的字段");
     patch.updated_at = new Date().toISOString();
 
@@ -73,7 +94,7 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
     if (error) throw new Error(`更新应用失败: ${error.message}`);
     if (!data) return fail("应用不存在", 404);
     void triggerGatewayReload("应用更新");
-    return ok(data);
+    return ok(serializeApp(data as unknown as Record<string, unknown>));
   } catch (err) {
     return fail(err instanceof Error ? err.message : "更新失败", 500);
   }

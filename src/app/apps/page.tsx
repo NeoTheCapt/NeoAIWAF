@@ -51,6 +51,16 @@ interface App {
   mode: "protection" | "detection";
   rule_set_id: string | null;
   created_at: string;
+  real_ip_header: "remote" | "x-forwarded-for" | "x-real-ip" | "custom";
+  real_ip_custom_header: string | null;
+  ws_enabled: boolean;
+  host_mode: "origin" | "upstream" | "custom";
+  custom_host: string | null;
+  upstream_timeout_sec: number;
+  max_body_kb: number;
+  tls_enabled: boolean;
+  tls_cert: string | null;
+  has_tls_key: boolean;
 }
 
 interface RuleSet {
@@ -81,6 +91,16 @@ const EMPTY_FORM = {
   description: "",
   mode: "protection" as "protection" | "detection",
   rule_set_id: "" as string,
+  real_ip_header: "remote" as "remote" | "x-forwarded-for" | "x-real-ip" | "custom",
+  real_ip_custom_header: "",
+  ws_enabled: false,
+  host_mode: "origin" as "origin" | "upstream" | "custom",
+  custom_host: "",
+  upstream_timeout_sec: 30,
+  max_body_kb: 1024,
+  tls_enabled: false,
+  tls_cert: "",
+  tls_key: "",
 };
 
 export default function AppsPage() {
@@ -130,6 +150,16 @@ export default function AppsPage() {
       description: app.description ?? "",
       mode: app.mode,
       rule_set_id: app.rule_set_id ?? "",
+      real_ip_header: app.real_ip_header ?? "remote",
+      real_ip_custom_header: app.real_ip_custom_header ?? "",
+      ws_enabled: app.ws_enabled ?? false,
+      host_mode: app.host_mode ?? "origin",
+      custom_host: app.custom_host ?? "",
+      upstream_timeout_sec: app.upstream_timeout_sec ?? 30,
+      max_body_kb: app.max_body_kb ?? 1024,
+      tls_enabled: app.tls_enabled ?? false,
+      tls_cert: app.tls_cert ?? "",
+      tls_key: "",
     });
     setDialogOpen(true);
   }
@@ -149,6 +179,16 @@ export default function AppsPage() {
         description: form.description || null,
         mode: form.mode,
         rule_set_id: form.rule_set_id || null,
+        real_ip_header: form.real_ip_header,
+        real_ip_custom_header: form.real_ip_header === "custom" ? form.real_ip_custom_header.trim() : null,
+        ws_enabled: form.ws_enabled,
+        host_mode: form.host_mode,
+        custom_host: form.host_mode === "custom" ? form.custom_host.trim() : null,
+        upstream_timeout_sec: form.upstream_timeout_sec,
+        max_body_kb: form.max_body_kb,
+        tls_enabled: form.tls_enabled,
+        tls_cert: form.tls_cert.trim() ? form.tls_cert.trim() + "\n" : null,
+        tls_key: form.tls_key,
       };
       const res = await fetch(editing ? `/api/apps/${editing.id}` : "/api/apps", {
         method: editing ? "PATCH" : "POST",
@@ -368,7 +408,7 @@ export default function AppsPage() {
 
       {/* 创建/编辑弹窗 */}
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="border-border bg-card sm:max-w-[520px]">
+        <DialogContent className="max-h-[92vh] overflow-y-auto border-border bg-card sm:max-w-[560px]">
           <DialogHeader>
             <DialogTitle className="text-[15px]">
               {editing ? fmt(t.apps.dialogEdit, { name: editing.name }) : t.apps.dialogCreate}
@@ -476,6 +516,157 @@ export default function AppsPage() {
                 {form.domain && <div>{t.apps.productionAccess} https://{form.domain}/</div>}
               </div>
             )}
+
+            {/* 网关配置 */}
+            <div className="space-y-3 rounded-md border border-line p-3">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                {t.apps.sectionGateway}
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label className="text-[12px] text-muted-foreground">{t.apps.realIpHeader}</Label>
+                  <Select
+                    value={form.real_ip_header}
+                    onValueChange={(v) =>
+                      setForm({ ...form, real_ip_header: v as typeof form.real_ip_header })
+                    }
+                  >
+                    <SelectTrigger className="border-input bg-raised text-[13px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="border-border bg-popover">
+                      <SelectItem value="remote">{t.apps.realIpRemote}</SelectItem>
+                      <SelectItem value="x-forwarded-for">X-Forwarded-For</SelectItem>
+                      <SelectItem value="x-real-ip">X-Real-IP</SelectItem>
+                      <SelectItem value="custom">{t.apps.realIpCustom}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-[12px] text-muted-foreground">{t.apps.hostMode}</Label>
+                  <Select
+                    value={form.host_mode}
+                    onValueChange={(v) =>
+                      setForm({ ...form, host_mode: v as typeof form.host_mode })
+                    }
+                  >
+                    <SelectTrigger className="border-input bg-raised text-[13px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="border-border bg-popover">
+                      <SelectItem value="origin">{t.apps.hostOrigin}</SelectItem>
+                      <SelectItem value="upstream">{t.apps.hostUpstream}</SelectItem>
+                      <SelectItem value="custom">{t.apps.hostCustom}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                {form.real_ip_header === "custom" && (
+                  <div className="space-y-1.5">
+                    <Label className="text-[12px] text-muted-foreground">{t.apps.realIpCustomHeader}</Label>
+                    <Input
+                      value={form.real_ip_custom_header}
+                      onChange={(e) => setForm({ ...form, real_ip_custom_header: e.target.value })}
+                      placeholder={t.apps.realIpCustomPlaceholder}
+                      className="border-input bg-raised font-mono text-[13px]"
+                    />
+                  </div>
+                )}
+                {form.host_mode === "custom" && (
+                  <div className="space-y-1.5">
+                    <Label className="text-[12px] text-muted-foreground">{t.apps.hostCustom}</Label>
+                    <Input
+                      value={form.custom_host}
+                      onChange={(e) => setForm({ ...form, custom_host: e.target.value })}
+                      placeholder={t.apps.customHostPlaceholder}
+                      className="border-input bg-raised font-mono text-[13px]"
+                    />
+                  </div>
+                )}
+              </div>
+              <p className="text-[11px] text-muted-foreground">{t.apps.realIpHint}</p>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label className="text-[12px] text-muted-foreground">{t.apps.timeoutSec}</Label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={600}
+                    value={form.upstream_timeout_sec}
+                    onChange={(e) =>
+                      setForm({ ...form, upstream_timeout_sec: Number(e.target.value) || 30 })
+                    }
+                    className="border-input bg-raised font-mono text-[13px]"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-[12px] text-muted-foreground">{t.apps.maxBodyKb}</Label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={10240}
+                    value={form.max_body_kb}
+                    onChange={(e) =>
+                      setForm({ ...form, max_body_kb: Number(e.target.value) || 1024 })
+                    }
+                    className="border-input bg-raised font-mono text-[13px]"
+                  />
+                </div>
+              </div>
+              <p className="text-[11px] text-muted-foreground">{t.apps.maxBodyHint}</p>
+              <div className="flex items-center justify-between rounded-md border border-line bg-raised px-3 py-2">
+                <div className="space-y-0.5">
+                  <div className="text-[13px] font-medium">{t.apps.wsEnabled}</div>
+                  <div className="text-[11px] text-muted-foreground">{t.apps.wsEnabledHint}</div>
+                </div>
+                <Switch
+                  checked={form.ws_enabled}
+                  onCheckedChange={(v) => setForm({ ...form, ws_enabled: v })}
+                />
+              </div>
+            </div>
+
+            {/* HTTPS 证书 */}
+            <div className="space-y-3 rounded-md border border-line p-3">
+              <div className="flex items-center justify-between">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                  {t.apps.sectionTls}
+                </div>
+                <Switch
+                  checked={form.tls_enabled}
+                  onCheckedChange={(v) => setForm({ ...form, tls_enabled: v })}
+                />
+              </div>
+              <p className="text-[11px] text-muted-foreground">{t.apps.tlsEnabledHint}</p>
+              {form.tls_enabled && (
+                <>
+                  <div className="space-y-1.5">
+                    <Label className="text-[12px] text-muted-foreground">{t.apps.tlsCert}</Label>
+                    <Textarea
+                      value={form.tls_cert}
+                      onChange={(e) => setForm({ ...form, tls_cert: e.target.value })}
+                      placeholder={t.apps.tlsCertPlaceholder}
+                      rows={3}
+                      className="border-input bg-raised font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-[12px] text-muted-foreground">
+                      {t.apps.tlsKey}
+                      {editing?.has_tls_key && (
+                        <span className="ml-1 text-phosphor">{t.apps.tlsKeepHint}</span>
+                      )}
+                    </Label>
+                    <Textarea
+                      value={form.tls_key}
+                      onChange={(e) => setForm({ ...form, tls_key: e.target.value })}
+                      placeholder={t.apps.tlsKeyPlaceholder}
+                      rows={3}
+                      className="border-input bg-raised font-mono text-[11px]"
+                    />
+                  </div>
+                </>
+              )}
+            </div>
           </div>
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => setDialogOpen(false)}>

@@ -100,6 +100,20 @@ export interface ProtectedApp {
   enabled: boolean;
   mode: "protection" | "detection";
   rule_set_id: string | null;
+  /** 真实 IP 来源：remote | x-forwarded-for | x-real-ip | custom */
+  real_ip_header: string;
+  real_ip_custom_header: string | null;
+  /** WebSocket 透传开关 */
+  ws_enabled: boolean;
+  /** Host 头改写：origin | upstream | custom */
+  host_mode: string;
+  custom_host: string | null;
+  upstream_timeout_sec: number;
+  max_body_kb: number;
+  /** 应用级 HTTPS（SNI 证书） */
+  tls_enabled: boolean;
+  tls_cert: string | null;
+  tls_key: string | null;
   created_at: string;
   updated_at: string;
 }
