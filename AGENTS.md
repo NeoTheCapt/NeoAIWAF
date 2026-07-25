@@ -20,7 +20,7 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 │   ├── app/                             # 管理后台（Next.js，端口 DEPLOY_RUN_PORT=5000）
 │   │   ├── api/
 │   │   │   ├── apps/                    # 接入应用 CRUD（含 domain 字段）
-│   │   │   ├── rulesets/                # 规则集 CRUD + [id]/clone 版本克隆
+│   │   │   ├── rulesets/                # 规则集 CRUD + [id]/clone 版本克隆 + [id]/sync-upstream CRS 上游同步
 │   │   │   ├── rules/                   # 规则 CRUD + rules/test 沙箱调试
 │   │   │   ├── logs/ + logs/export/     # 日志查询 + CSV 导出
 │   │   │   ├── stats/                   # 仪表盘聚合统计
@@ -39,6 +39,8 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 │   │   ├── gateway/server.ts            # WAF 网关（一体化反代 + /__waf/inspect 外置检测端点，5100）
 │   │   ├── demo-shop/server.ts          # 独立演示业务站点/下游上游（端口 WAF_DEMO_PORT=5200）
 │   │   ├── waf/
+│   │   │   ├── crs-parser.ts            # CRS .conf 解析器（import-crs.mjs 的 TS 忠实移植，供上游同步复用）
+│   │   │   ├── crs-sync.ts              # CRS 上游同步：版本查询/包下载解析/按 rule_id diff 合并/词表刷新
 │   │   │   ├── parser.ts                # SecRule 语法解析（含 SecAction/SecDefaultAction/SecMarker/setvar/skipAfter）
 │   │   │   ├── operators.ts             # 操作符（含 @pmFromFile/@validateByteRange）与 t: 转换函数
 │   │   │   ├── engine.ts                # 变量求值、TX 宏展开、setvar 执行、规则链评估、异常评分
@@ -141,6 +143,7 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 - **陷阱**：pattern 内含 `"` 或 `\` 时必须按 `\\` `\"` 转义写入 SecRule 文本（parser 会反转义），否则规则解析失败被跳过。
 - **TX 键大小写**：`%{tx.xxx}` 宏展开与 setvar 写入一律使用小写 tx. 前缀键，混用大小写会导致评分失效（历史 bug）。
 - **CRS 收录边界**：crs-data/crs-rules.json 收录 320/351 条原版规则（91%）；含 MATCHED_VAR 引用、ctl、persistent 集合等语义偏差项已跳过（见 scripts/import-crs.mjs 输出）。
+- **CRS 上游同步**：`POST /api/rulesets/[id]/sync-upstream`（admin，仅 source='crs-official' 集）——版本查询走 `releases/latest` 302 跳转解析 tag（规避 GitHub API 匿名限流；配置 `GITHUB_TOKEN` 时走 API）；下载 tag 源码归档（codeload）解压解析；按 rule_id diff：新增 insert、内容变更 update（**enabled 保留本地调整**）、上游移除 delete；同步刷新 crs-data/*.data 词表并 triggerGatewayReload。解析语义与种子完全一致（force 同版本重同步 updated=0）。前端规则页 CRS 集卡片「同步上游」按钮。
 
 ### Hydration 问题防范
 

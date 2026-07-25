@@ -12,6 +12,7 @@ import {
   Search,
   CheckCircle2,
   XCircle,
+  RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/waf/page-header";
@@ -119,6 +120,7 @@ export default function RulesPage() {
   const [testOpen, setTestOpen] = useState(false);
   const [cloneOpen, setCloneOpen] = useState(false);
   const [cloneVersion, setCloneVersion] = useState("");
+  const [syncing, setSyncing] = useState(false);
 
   const loadSets = useCallback(async () => {
     const res = await fetch("/api/rulesets", { cache: "no-store" });
@@ -250,6 +252,53 @@ export default function RulesPage() {
       loadSets();
     } else {
       toast.error(json.error ?? t.rules.opFailed);
+    }
+  }
+
+  interface SyncReport {
+    status: "synced" | "already_latest";
+    from_version: string;
+    to_version: string;
+    added: number;
+    updated: number;
+    removed: number;
+    total_upstream: number;
+    skipped_unsupported: number;
+    data_files_updated: number;
+  }
+
+  async function syncUpstream(set: RuleSet) {
+    if (syncing) return;
+    setSyncing(true);
+    try {
+      const res = await fetch(`/api/rulesets/${set.id}/sync-upstream`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const json = (await res.json()) as ApiJson<SyncReport>;
+      if (json.success && json.data) {
+        const r = json.data;
+        if (r.status === "already_latest") {
+          toast.success(fmt(t.rules.syncUpToDate, { version: r.to_version }));
+        } else {
+          toast.success(
+            fmt(t.rules.syncReport, {
+              from: r.from_version,
+              to: r.to_version,
+              added: r.added,
+              updated: r.updated,
+              removed: r.removed,
+            })
+          );
+        }
+        loadSets();
+        loadRules();
+      } else {
+        toast.error(json.error ?? t.rules.syncFailed);
+      }
+    } finally {
+      setSyncing(false);
     }
   }
 
@@ -396,6 +445,18 @@ export default function RulesPage() {
               </CardTitle>
               {activeSet && (
                 <div className="flex items-center gap-1.5">
+                  {activeSet.source === "crs-official" && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={syncing}
+                      className="h-7 border-[#60a5fa]/40 bg-transparent text-[11.5px] text-[#60a5fa] hover:bg-[#60a5fa]/10"
+                      onClick={() => syncUpstream(activeSet)}
+                    >
+                      <RefreshCw className={cn("mr-1 h-3 w-3", syncing && "animate-spin")} />
+                      {syncing ? t.rules.syncing : t.rules.syncUpstream}
+                    </Button>
+                  )}
                   {activeSet.status !== "active" && (
                     <Button
                       variant="outline"
