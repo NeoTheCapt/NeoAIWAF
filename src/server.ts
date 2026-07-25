@@ -1,12 +1,14 @@
 import { createServer } from 'http';
 import { parse } from 'url';
 import next from 'next';
+import { startGatewayServer } from '@/lib/gateway/server';
+import { startDemoShopServer } from '@/lib/demo-shop/server';
 
 const dev = process.env.COZE_PROJECT_ENV !== 'PROD';
 const hostname = process.env.HOSTNAME || 'localhost';
 const port = parseInt(process.env.PORT || '5000', 10);
 
-// Create Next.js app
+// Create Next.js app（管理后台控制台，独立入口）
 const app = next({ dev, hostname, port });
 const handle = app.getRequestHandler();
 
@@ -32,4 +34,10 @@ app.prepare().then(() => {
       }`,
     );
   });
+
+  // 独立 WAF 反向代理网关（业务流量入口，按 Host 域名 / slug 路由）
+  startGatewayServer();
+
+  // 独立演示业务站点（WAF 下游上游应用）
+  startDemoShopServer();
 });

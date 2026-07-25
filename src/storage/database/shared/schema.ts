@@ -24,6 +24,7 @@ export const protectedApps = pgTable(
     id: varchar("id", { length: 36 }).primaryKey().default(sql`gen_random_uuid()`),
     name: varchar("name", { length: 128 }).notNull(),
     slug: varchar("slug", { length: 64 }).notNull(),
+    domain: varchar("domain", { length: 255 }),
     upstreamUrl: text("upstream_url").notNull(),
     description: text("description"),
     enabled: boolean("enabled").notNull().default(true),
@@ -34,6 +35,7 @@ export const protectedApps = pgTable(
   },
   (table) => [
     uniqueIndex("protected_apps_slug_uidx").on(table.slug),
+    uniqueIndex("protected_apps_domain_uidx").on(table.domain),
     index("protected_apps_enabled_idx").on(table.enabled),
     index("protected_apps_rule_set_id_idx").on(table.ruleSetId),
   ]
@@ -82,7 +84,7 @@ export const wafRules = pgTable(
     index("waf_rules_rule_set_id_idx").on(table.ruleSetId),
     index("waf_rules_category_idx").on(table.category),
     index("waf_rules_enabled_idx").on(table.enabled),
-    index("waf_rules_rule_set_rule_id_idx").on(table.ruleSetId, table.ruleId),
+    uniqueIndex("waf_rules_rule_set_rule_id_idx").on(table.ruleSetId, table.ruleId),
   ]
 );
 

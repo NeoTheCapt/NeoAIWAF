@@ -1,24 +1,23 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
-import { Plus, Pencil, Trash2, ExternalLink, Globe } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
+import { ExternalLink, Globe, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { PageHeader } from "@/components/waf/page-header";
 import { StatusDot } from "@/components/waf/badges";
-import { Card, CardContent } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogFooter,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
@@ -26,6 +25,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -43,7 +43,8 @@ interface App {
   id: string;
   name: string;
   slug: string;
-  upstream: string;
+  domain: string | null;
+  upstream_url: string;
   description: string | null;
   enabled: boolean;
   mode: "protection" | "detection";
@@ -59,6 +60,12 @@ interface RuleSet {
   is_default: boolean;
 }
 
+interface SystemInfo {
+  admin_console: { port: number; url: string; role: string };
+  gateway: { port: number; url: string; role: string };
+  demo_upstream: { port: number; role: string };
+}
+
 interface ApiJson<T> {
   success: boolean;
   data?: T;
@@ -68,7 +75,8 @@ interface ApiJson<T> {
 const EMPTY_FORM = {
   name: "",
   slug: "",
-  upstream: "",
+  domain: "",
+  upstream_url: "",
   description: "",
   mode: "protection" as "protection" | "detection",
   rule_set_id: "" as string,
@@ -77,6 +85,7 @@ const EMPTY_FORM = {
 export default function AppsPage() {
   const [apps, setApps] = useState<App[] | null>(null);
   const [ruleSets, setRuleSets] = useState<RuleSet[]>([]);
+  const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<App | null>(null);
   const [form, setForm] = useState(EMPTY_FORM);
@@ -84,15 +93,18 @@ export default function AppsPage() {
   const [deleting, setDeleting] = useState<App | null>(null);
 
   const load = useCallback(async () => {
-    const [appsRes, setsRes] = await Promise.all([
+    const [appsRes, setsRes, infoRes] = await Promise.all([
       fetch("/api/apps", { cache: "no-store" }),
       fetch("/api/rulesets", { cache: "no-store" }),
+      fetch("/api/system/info", { cache: "no-store" }),
     ]);
     const appsJson = (await appsRes.json()) as ApiJson<{ items: App[] }>;
     const setsJson = (await setsRes.json()) as ApiJson<{ items: RuleSet[] }>;
+    const infoJson = (await infoRes.json()) as ApiJson<SystemInfo>;
     if (appsJson.success && appsJson.data) setApps(appsJson.data.items);
     else toast.error(appsJson.error ?? "加载应用失败");
     if (setsJson.success && setsJson.data) setRuleSets(setsJson.data.items);
+    if (infoJson.success && infoJson.data) setSysInfo(infoJson.data);
   }, []);
 
   useEffect(() => {
@@ -110,7 +122,8 @@ export default function AppsPage() {
     setForm({
       name: app.name,
       slug: app.slug,
-      upstream: app.upstream,
+      domain: app.domain ?? "",
+      upstream_url: app.upstream_url,
       description: app.description ?? "",
       mode: app.mode,
       rule_set_id: app.rule_set_id ?? "",
@@ -119,7 +132,7 @@ export default function AppsPage() {
   }
 
   async function save() {
-    if (!form.name.trim() || !form.slug.trim() || !form.upstream.trim()) {
+    if (!form.name.trim() || !form.slug.trim() || !form.upstream_url.trim()) {
       toast.error("名称、接入标识、上游地址均为必填");
       return;
     }
@@ -128,7 +141,8 @@ export default function AppsPage() {
       const payload = {
         name: form.name,
         slug: form.slug,
-        upstream: form.upstream,
+        domain: form.domain.trim() || null,
+        upstream_url: form.upstream_url,
         description: form.description || null,
         mode: form.mode,
         rule_set_id: form.rule_set_id || null,
@@ -182,7 +196,7 @@ export default function AppsPage() {
     <div>
       <PageHeader
         title="应用接入"
-        description="以反向代理方式接入 Web 应用，流量经 WAF 引擎检测后转发至上游"
+        description="业务站点以独立域名接入 WAF 网关，流量经引擎检测后反代至下游上游"
       >
         <Button
           onClick={openCreate}
@@ -193,6 +207,30 @@ export default function AppsPage() {
           接入应用
         </Button>
       </PageHeader>
+
+      {/* 拓扑提示 */}
+      {sysInfo && (
+        <Card className="mb-4 border-border bg-card">
+          <CardContent className="flex flex-wrap items-center gap-x-6 gap-y-2 px-5 py-3 text-[12px]">
+            <span className="flex items-center gap-1.5 text-muted-foreground">
+              <ShieldCheck className="h-3.5 w-3.5 text-phosphor" />
+              流量路径：客户端 → <span className="font-mono text-phosphor">WAF 网关</span>（独立入口
+              <a
+                href={sysInfo.gateway.url}
+                target="_blank"
+                rel="noreferrer"
+                className="ml-1 font-mono text-phosphor hover:underline"
+              >
+                {sysInfo.gateway.url.replace(/^https?:\/\//, "")}
+              </a>
+              ）→ 下游业务站点
+            </span>
+            <span className="text-muted-foreground/70">
+              生产接入：将业务域名 CNAME 到网关入口，并在应用上配置该域名
+            </span>
+          </CardContent>
+        </Card>
+      )}
 
       <Card className="border-border bg-card">
         <CardContent className="px-0 py-0">
@@ -209,8 +247,8 @@ export default function AppsPage() {
               <thead>
                 <tr className="border-b border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
                   <th className="px-5 py-2.5 font-medium">应用</th>
-                  <th className="py-2.5 font-medium">接入地址</th>
-                  <th className="py-2.5 font-medium">上游</th>
+                  <th className="py-2.5 font-medium">业务访问地址（经 WAF 网关）</th>
+                  <th className="py-2.5 font-medium">下游上游</th>
                   <th className="py-2.5 font-medium">模式</th>
                   <th className="py-2.5 font-medium">规则集</th>
                   <th className="py-2.5 font-medium">状态</th>
@@ -220,6 +258,7 @@ export default function AppsPage() {
               <tbody>
                 {apps.map((app) => {
                   const boundSet = ruleSets.find((s) => s.id === app.rule_set_id);
+                  const previewUrl = sysInfo ? `${sysInfo.gateway.url}/${app.slug}/` : null;
                   return (
                     <tr key={app.id} className="row-glow border-b border-border/60 text-[13px]">
                       <td className="px-5 py-3">
@@ -236,17 +275,35 @@ export default function AppsPage() {
                         </div>
                       </td>
                       <td className="py-3">
-                        <a
-                          href={`/gateway/${app.slug}/`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 font-mono text-[12px] text-phosphor hover:underline"
-                        >
-                          /gateway/{app.slug}/ <ExternalLink className="h-3 w-3" />
-                        </a>
+                        <div className="space-y-1">
+                          {app.domain && (
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-[12px] text-foreground">
+                                https://{app.domain}
+                              </span>
+                              <Badge
+                                variant="outline"
+                                className="border-phosphor/30 bg-phosphor/10 font-mono text-[9px] uppercase text-phosphor"
+                              >
+                                业务域名
+                              </Badge>
+                            </div>
+                          )}
+                          {previewUrl && (
+                            <a
+                              href={previewUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground hover:text-phosphor hover:underline"
+                            >
+                              {previewUrl.replace(/^https?:\/\//, "")}
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
                       </td>
-                      <td className="max-w-[220px] truncate py-3 font-mono text-[12px] text-muted-foreground">
-                        {app.upstream}
+                      <td className="max-w-[200px] truncate py-3 font-mono text-[12px] text-muted-foreground">
+                        {app.upstream_url}
                       </td>
                       <td className="py-3">
                         <Badge
@@ -320,7 +377,7 @@ export default function AppsPage() {
               </div>
               <div className="space-y-1.5">
                 <Label className="text-[12px] text-muted-foreground">
-                  接入标识 (slug，字母/数字/中划线)
+                  接入标识 (slug，预览路径用)
                 </Label>
                 <Input
                   value={form.slug}
@@ -332,12 +389,23 @@ export default function AppsPage() {
             </div>
             <div className="space-y-1.5">
               <Label className="text-[12px] text-muted-foreground">
-                上游地址（支持 {"{PORT}"} 占位符指代本服务端口）
+                业务域名（生产模式按 Host 路由，需 CNAME 到 WAF 网关）
               </Label>
               <Input
-                value={form.upstream}
-                onChange={(e) => setForm({ ...form, upstream: e.target.value })}
-                placeholder="http://127.0.0.1:{PORT}/api/demo-app"
+                value={form.domain}
+                onChange={(e) => setForm({ ...form, domain: e.target.value })}
+                placeholder="shop.example.com（可选）"
+                className="border-input bg-raised font-mono text-[13px]"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[12px] text-muted-foreground">
+                下游上游地址（WAF 检测通过后转发到此地址）
+              </Label>
+              <Input
+                value={form.upstream_url}
+                onChange={(e) => setForm({ ...form, upstream_url: e.target.value })}
+                placeholder="http://127.0.0.1:8080"
                 className="border-input bg-raised font-mono text-[13px]"
               />
             </div>
@@ -392,9 +460,10 @@ export default function AppsPage() {
                 className="border-input bg-raised text-[13px]"
               />
             </div>
-            {form.slug && (
-              <div className="rounded-md border border-phosphor/20 bg-phosphor/5 px-3 py-2 font-mono text-[11.5px] text-phosphor">
-                接入后访问路径：/gateway/{form.slug || "<slug>"}/…
+            {form.slug && sysInfo && (
+              <div className="space-y-1 rounded-md border border-phosphor/20 bg-phosphor/5 px-3 py-2 font-mono text-[11.5px] text-phosphor">
+                <div>预览访问：{sysInfo.gateway.url}/{form.slug}/…</div>
+                {form.domain && <div>生产访问：https://{form.domain}/（CNAME → 网关入口）</div>}
               </div>
             )}
           </div>
@@ -418,9 +487,9 @@ export default function AppsPage() {
       <AlertDialog open={!!deleting} onOpenChange={(v) => !v && setDeleting(null)}>
         <AlertDialogContent className="border-border bg-card">
           <AlertDialogHeader>
-            <AlertDialogTitle className="text-[15px]">删除应用「{deleting?.name}」？</AlertDialogTitle>
-            <AlertDialogDescription className="text-[12.5px] text-muted-foreground">
-              删除后该应用的代理入口将立即失效，已产生的日志会保留但不再关联应用。
+            <AlertDialogTitle className="text-[15px]">确认删除应用？</AlertDialogTitle>
+            <AlertDialogDescription className="text-[13px]">
+              将删除「{deleting?.name}」及其接入配置，已产生的日志与审计数据保留。此操作不可撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

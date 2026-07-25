@@ -68,6 +68,7 @@ export interface ProtectedApp {
   id: string;
   name: string;
   slug: string;
+  domain: string | null;
   upstream_url: string;
   description: string | null;
   enabled: boolean;

@@ -16,38 +16,47 @@ Aegis WAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式�
 
 ```
 ├── src/
-│   ├── app/
-│   │   ├── gateway/[...path]/route.ts   # 反向代理网关（全部 HTTP 方法），流量检测与拦截入口
+│   ├── server.ts                        # 进程入口：同时启动三个服务（Next 后台 + WAF 网关 + 演示站点）
+│   ├── app/                             # 管理后台（Next.js，端口 DEPLOY_RUN_PORT=5000）
 │   │   ├── api/
-│   │   │   ├── apps/                    # 接入应用 CRUD
+│   │   │   ├── apps/                    # 接入应用 CRUD（含 domain 字段）
 │   │   │   ├── rulesets/                # 规则集 CRUD + [id]/clone 版本克隆
 │   │   │   ├── rules/                   # 规则 CRUD + rules/test 沙箱调试
 │   │   │   ├── logs/ + logs/export/     # 日志查询 + CSV 导出
 │   │   │   ├── stats/                   # 仪表盘聚合统计
 │   │   │   ├── settings/                # 平台配置
+│   │   │   ├── system/info/             # 部署拓扑（后台/网关/下游地址）
 │   │   │   ├── ai/audit/                # AI 审计报告生成（SSE 流式）
 │   │   │   ├── ai/generate-rule/        # AI 生成 SecRule（invoke + 解析校验）
 │   │   │   ├── audit/                   # 审计报告查询/删除
-│   │   │   ├── chat/                    # AI 安全助手（SSE 流式）
-│   │   │   └── demo-app/                # 内置演示上游（验证反代链路）
+│   │   │   └── chat/                    # AI 安全助手（SSE 流式）
 │   │   ├── page.tsx                     # 仪表盘
 │   │   ├── apps|rules|logs|audit|chat|settings/page.tsx
-│   ├── lib/waf/
-│   │   ├── parser.ts                    # SecRule 语法解析（变量/操作符/动作/链式）
-│   │   ├── operators.ts                 # @rx/@pm/@detectSQLi 等操作符与 t: 转换函数
-│   │   ├── engine.ts                    # 变量求值、规则链评估、buildArgs
-│   │   ├── store.ts                     # DB 规则加载 + 15s 编译缓存
-│   │   ├── seed.ts                      # 内置规则集/演示应用种子（SEED_VERSION 版本化重铺）
-│   │   ├── log.ts                       # 访问/拦截日志写入
-│   │   └── types.ts
-│   ├── lib/llm.ts                       # LLMClient 工厂 + sseResponse 工具
+│   ├── lib/
+│   │   ├── gateway/server.ts            # 独立 WAF 反向代理网关（端口 WAF_GATEWAY_PORT=5100）
+│   │   ├── demo-shop/server.ts          # 独立演示业务站点/下游上游（端口 WAF_DEMO_PORT=5200）
+│   │   ├── waf/
+│   │   │   ├── parser.ts                # SecRule 语法解析（变量/操作符/动作/链式）
+│   │   │   ├── operators.ts             # @rx/@pm/@detectSQLi 等操作符与 t: 转换函数
+│   │   │   ├── engine.ts                # 变量求值、规则链评估、buildArgs
+│   │   │   ├── store.ts                 # DB 规则加载 + 15s 编译缓存
+│   │   │   ├── seed.ts                  # 内置规则集/演示应用种子（SEED_VERSION 版本化幂等 upsert）
+│   │   │   ├── block-page.ts            # 403 拦截页
+│   │   │   ├── log.ts                   # 访问/拦截日志写入
+│   │   │   └── types.ts
+│   │   ├── llm.ts                       # LLMClient 工厂 + sseResponse 工具
 │   └── storage/database/shared/schema.ts# Drizzle 表结构（改动后 coze-coding-ai db upgrade）
 ├── DESIGN.md                            # 视觉设计规范（暗色 SOC 风格）
 ```
 
 ## 核心机制
 
-- **流量接入**：应用以 slug 接入 → `https://<domain>/gateway/<slug>/<path>` 代理到 `upstream_url`；`{PORT}` 占位符运行时替换为 `DEPLOY_RUN_PORT`。
+- **三服务拓扑**（同一进程，`src/server.ts` 启动）：
+  - 管理后台 `DEPLOY_RUN_PORT=5000`（Next.js，仅管理功能，不承载业务流量）
+  - WAF 网关 `WAF_GATEWAY_PORT=5100`（独立 HTTP 服务，业务流量唯一入口）
+  - 演示下游 `WAF_DEMO_PORT=5200`（独立业务站点，仅作上游，不应直接对外）
+  - 公网映射：沙箱按 `<id>-<port>.dev.coze.site` 暴露各端口；拓扑见 `GET /api/system/info`。
+- **流量接入**：网关按两级匹配定位应用——① `Host` 头命中 `protected_apps.domain`（生产语义，业务域名 CNAME 到网关）；② 首段路径命中 `slug`（沙箱预览语义，剥前缀后反代）。代理到 `upstream_url`。
 - **检测流程**：网关构造 WafRequestContext → `loadCompiledRules`（15s 缓存）→ `evaluateRequest` → 阻断（403 拦截页）/ 检测放行 / 放行，全程写 `waf_logs`。
 - **规则模式**：应用 `mode=protection` 拦截、`detection` 仅记录；规则 `action=block|log`。
 - **RLS**：全部表已启用 RLS（无 anon 策略），仅服务端 service role 访问，禁止前端直连 DB。
@@ -76,5 +85,6 @@ Aegis WAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式�
 
 ## 验证
 
-- 所有检查与接口测试必须经 `test_run` 执行（自动跑 `pnpm lint --quiet` / `pnpm ts-check`）。
-- 关键回归用例：`/gateway/demo/api/products?q=1%27%20OR%20%271%27%3D%271` 应返回 403；`?q=phone` 应返回 200。
+- 所有检查与接口测试必须经 `test_run` 执行（自动跑 `pnpm lint --quiet` / `pnpm ts-check`）。注意：`test_run` 会把 `localhost:<任意端口>` 重写为主端口 5000，网关（5100）/下游（5200）的端口级验证需用 exec_shell 直连 `127.0.0.1:5100`。
+- 关键回归用例（网关 5100 端口）：`/demo/api/products?q=1%27%20OR%20%271%27%3D%271` 应返回 403；`?q=phone` 应返回 200；`Host: demo-shop.aegis.local` 直接访问 `/api/products` 应命中域名路由。
+- 公网网关域名上发起攻击载荷会被沙箱边缘代理拦截（444），属平台行为，不代表 WAF 失效。

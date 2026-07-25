@@ -236,7 +236,16 @@ const SEED_RULES: SeedRule[] = [
 ];
 
 // 种子版本：内置规则修复或扩充时递增，触发已有环境重铺内置规则
-const SEED_VERSION = "2";
+const SEED_VERSION = "5";
+
+/** 演示应用种子定义（独立域名 + 独立下游反代端口） */
+export const DEMO_APP_SEED = {
+  name: "DemoShop 演示商城",
+  slug: "demo",
+  domain: "demo-shop.aegis.local",
+  upstreamUrl: `http://127.0.0.1:${process.env.WAF_DEMO_PORT || 5200}`,
+  description: "独立部署的演示业务站点（下游上游服务），经 WAF 网关按域名/slug 接入。",
+};
 
 let seedPromise: Promise<void> | null = null;
 
@@ -268,7 +277,10 @@ async function insertBuiltinRules(client: DbClient, ruleSetId: string): Promise<
     pattern: r.pattern,
     sec_rule: buildSecRule(r),
   }));
-  const { error } = await client.from("waf_rules").insert(ruleRows);
+  // 幂等 upsert：依赖 (rule_set_id, rule_id) 唯一约束，重复种子/并发种子不会产生重复规则
+  const { error } = await client
+    .from("waf_rules")
+    .upsert(ruleRows, { onConflict: "rule_set_id,rule_id" });
   if (error) throw new Error(`插入内置规则失败: ${error.message}`);
 }
 
@@ -305,13 +317,20 @@ async function doSeed(): Promise<void> {
       .maybeSingle();
     if (setQueryError) throw new Error(`查询内置规则集失败: ${setQueryError.message}`);
     if (builtinSet) {
-      const { error: delError } = await client
-        .from("waf_rules")
-        .delete()
-        .eq("rule_set_id", builtinSet.id);
-      if (delError) throw new Error(`重铺内置规则失败: ${delError.message}`);
+      // 直接幂等 upsert（不先删除，避免并发种子造成防护空窗与重复数据）
       await insertBuiltinRules(client, builtinSet.id);
     }
+    // 同步演示应用的独立域名与下游地址（架构升级：独立网关 + 独立上游）
+    const { error: demoError } = await client
+      .from("protected_apps")
+      .update({
+        name: DEMO_APP_SEED.name,
+        domain: DEMO_APP_SEED.domain,
+        upstream_url: DEMO_APP_SEED.upstreamUrl,
+        description: DEMO_APP_SEED.description,
+      })
+      .eq("slug", DEMO_APP_SEED.slug);
+    if (demoError) throw new Error(`同步演示应用失败: ${demoError.message}`);
     await markSeedVersion(client);
     return;
   }
@@ -346,12 +365,13 @@ async function doSeed(): Promise<void> {
   });
   if (aiSetError) throw new Error(`创建 AI 规则集失败: ${aiSetError.message}`);
 
-  // 4. 演示应用（{PORT} 占位符在代理时替换为运行端口）
+  // 4. 演示应用（独立域名 + 独立下游服务端口）
   const { error: appError } = await client.from("protected_apps").insert({
-    name: "Demo Web App",
-    slug: "demo",
-    upstream_url: "http://127.0.0.1:{PORT}/api/demo-app",
-    description: "内置演示后端，用于验证反代接入与拦截链路。",
+    name: DEMO_APP_SEED.name,
+    slug: DEMO_APP_SEED.slug,
+    domain: DEMO_APP_SEED.domain,
+    upstream_url: DEMO_APP_SEED.upstreamUrl,
+    description: DEMO_APP_SEED.description,
     enabled: true,
     mode: "protection",
     rule_set_id: builtinSet.id,

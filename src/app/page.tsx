@@ -322,7 +322,7 @@ export default function DashboardPage() {
                 <Skeleton className="h-40 w-full bg-muted/40" />
               </div>
             ) : data.recent_events.length === 0 ? (
-              <EmptyHint text="暂无安全事件，可通过 /gateway/demo/ 发起测试请求验证拦截" />
+              <EmptyHint text="暂无安全事件，可通过「应用接入」页的 WAF 网关地址发起测试请求验证拦截" />
             ) : (
               <table className="w-full text-left">
                 <thead>

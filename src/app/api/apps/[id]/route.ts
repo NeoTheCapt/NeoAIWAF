@@ -15,6 +15,7 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
     const body = (await request.json()) as Record<string, unknown>;
     const allowed = [
       "name",
+      "domain",
       "upstream_url",
       "description",
       "enabled",
@@ -27,6 +28,12 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
     }
     if (patch.mode && !["protection", "detection"].includes(patch.mode as string)) {
       return fail("模式仅支持 protection / detection");
+    }
+    if (patch.domain && !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{2,5})?$/.test(patch.domain as string)) {
+      return fail("业务域名格式不合法（示例：shop.example.com）");
+    }
+    if (typeof patch.domain === "string") {
+      patch.domain = patch.domain.trim().toLowerCase() || null;
     }
     if (Object.keys(patch).length === 0) return fail("没有可更新的字段");
     patch.updated_at = new Date().toISOString();

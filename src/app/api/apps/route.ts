@@ -14,7 +14,7 @@ export async function GET() {
     const client = getSupabaseClient();
     const { data: apps, error } = await client
       .from("protected_apps")
-      .select("id, name, slug, upstream_url, description, enabled, mode, rule_set_id, created_at, updated_at")
+      .select("id, name, slug, domain, upstream_url, description, enabled, mode, rule_set_id, created_at, updated_at")
       .order("created_at", { ascending: true });
     if (error) throw new Error(`查询应用失败: ${error.message}`);
 
@@ -40,6 +40,7 @@ export async function POST(request: NextRequest) {
     const body = (await request.json()) as {
       name?: string;
       slug?: string;
+      domain?: string | null;
       upstream_url?: string;
       description?: string;
       enabled?: boolean;
@@ -57,6 +58,9 @@ export async function POST(request: NextRequest) {
     if (body.mode && !["protection", "detection"].includes(body.mode)) {
       return fail("模式仅支持 protection / detection");
     }
+    if (body.domain && !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{2,5})?$/.test(body.domain)) {
+      return fail("业务域名格式不合法（示例：shop.example.com）");
+    }
 
     const client = getSupabaseClient();
     const { data, error } = await client
@@ -64,6 +68,7 @@ export async function POST(request: NextRequest) {
       .insert({
         name: body.name.trim(),
         slug: body.slug,
+        domain: body.domain?.trim().toLowerCase() || null,
         upstream_url: body.upstream_url.replace(/\/$/, ""),
         description: body.description ?? null,
         enabled: body.enabled ?? true,
