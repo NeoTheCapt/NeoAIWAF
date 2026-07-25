@@ -224,6 +224,45 @@ export const chatMessages = pgTable(
   (table) => [index("chat_messages_session_id_idx").on(table.sessionId)]
 );
 
+// 用户档案（auth.users 由 Supabase Auth 管理，本表承载业务角色与状态；首个注册用户自动成为 admin）
+export const userProfiles = pgTable(
+  "user_profiles",
+  {
+    userId: varchar("user_id", { length: 64 }).primaryKey(), // auth.users.id
+    email: varchar("email", { length: 255 }).notNull(),
+    fullName: varchar("full_name", { length: 128 }),
+    role: varchar("role", { length: 16 }).notNull().default("analyst"), // admin | analyst
+    status: varchar("status", { length: 16 }).notNull().default("active"), // active | disabled
+    lastLoginAt: timestamp("last_login_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("user_profiles_role_idx").on(table.role),
+    index("user_profiles_status_idx").on(table.status),
+  ]
+);
+
+// 安全日志（认证与用户管理审计：登录成功/失败、登出、注册、角色变更、禁用启用等）
+export const securityLogs = pgTable(
+  "security_logs",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().default(sql`gen_random_uuid()`),
+    userId: varchar("user_id", { length: 64 }), // 操作者（登录失败时可为空）
+    email: varchar("email", { length: 255 }),
+    event: varchar("event", { length: 32 }).notNull(), // login_success | login_failed | logout | register | user_role_change | user_status_change
+    detail: text("detail"),
+    ip: varchar("ip", { length: 64 }),
+    userAgent: varchar("user_agent", { length: 512 }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("security_logs_created_at_idx").on(table.createdAt),
+    index("security_logs_event_idx").on(table.event),
+    index("security_logs_user_id_idx").on(table.userId),
+  ]
+);
+
 // AI 助手写操作变更记录（执行前快照，支持一键回滚）
 export const changeLogs = pgTable(
   "change_logs",

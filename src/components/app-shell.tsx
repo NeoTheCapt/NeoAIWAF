@@ -13,10 +13,14 @@ import {
   Settings,
   Activity,
   Menu,
+  Users,
+  ShieldCheck,
+  LogOut,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useI18n } from "@/lib/i18n";
+import { useAuth } from "@/lib/auth/client";
 
 const NAV_ITEMS = [
   { href: "/", key: "dashboard", icon: LayoutDashboard },
@@ -26,6 +30,11 @@ const NAV_ITEMS = [
   { href: "/audit", key: "audit", icon: FileSearch },
   { href: "/chat", key: "chat", icon: MessageSquareText },
   { href: "/settings", key: "settings", icon: Settings },
+] as const;
+
+const ADMIN_NAV_ITEMS = [
+  { href: "/users", key: "users", icon: Users },
+  { href: "/security-logs", key: "securityLogs", icon: ShieldCheck },
 ] as const;
 
 function Brand() {
@@ -74,10 +83,13 @@ function LangSwitch() {
 function NavList({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
   const { t } = useI18n();
+  const { profile } = useAuth();
+  const isAdmin = profile !== null && profile !== false && profile.role === "admin";
+  const items = [...NAV_ITEMS, ...(isAdmin ? ADMIN_NAV_ITEMS : [])];
   return (
     <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 py-3">
       <LangSwitch />
-      {NAV_ITEMS.map((item) => {
+      {items.map((item) => {
         const active =
           item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
         return (
@@ -98,12 +110,51 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
                 active ? "text-phosphor" : "text-muted-foreground group-hover:text-foreground"
               )}
             />
-            {t.nav[item.key]}
+            {t.nav[item.key as keyof typeof t.nav]}
             {active && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-phosphor" />}
           </Link>
         );
       })}
     </nav>
+  );
+}
+
+function UserPanel() {
+  const { t } = useI18n();
+  const { profile, logout } = useAuth();
+  if (profile === null || profile === false) return null;
+  return (
+    <div className="border-t border-sidebar-border px-3 py-3">
+      <div className="flex items-center gap-2.5">
+        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-phosphor/30 bg-phosphor/10 font-mono text-[11px] font-semibold uppercase text-phosphor">
+          {(profile.fullName || profile.email).slice(0, 1)}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[12px] text-foreground">{profile.fullName || profile.email}</div>
+          <div className="flex items-center gap-1.5">
+            <span
+              className={cn(
+                "rounded border px-1 py-px font-mono text-[9px] uppercase",
+                profile.role === "admin"
+                  ? "border-phosphor/40 bg-phosphor/10 text-phosphor"
+                  : "border-sky-400/40 bg-sky-400/10 text-sky-400"
+              )}
+            >
+              {profile.role === "admin" ? t.auth.roleAdmin : t.auth.roleAnalyst}
+            </span>
+          </div>
+        </div>
+        <button
+          type="button"
+          aria-label={t.auth.logout}
+          title={t.auth.logout}
+          onClick={() => void logout()}
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-sidebar-border text-muted-foreground transition-colors hover:border-rose-400/40 hover:text-rose-400"
+        >
+          <LogOut className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -124,10 +175,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [navOpen, setNavOpen] = useState(false);
   const { t } = useI18n();
+  const { profile } = useAuth();
   const currentNav =
-    NAV_ITEMS.find((item) =>
+    [...NAV_ITEMS, ...ADMIN_NAV_ITEMS].find((item) =>
       item.href === "/" ? pathname === "/" : pathname.startsWith(item.href)
     ) ?? NAV_ITEMS[0];
+
+  // 登录页裸渲染（无侧边栏/顶栏）
+  if (pathname === "/login") {
+    return <>{children}</>;
+  }
+
+  // 会话校验中/未登录（守卫正在跳转）→ 占位，避免内容闪烁
+  if (profile === null || profile === false) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background">
+        <div className="flex items-center gap-2.5 font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
+          <span className="pulse-dot inline-block h-1.5 w-1.5 rounded-full bg-phosphor" />
+          {t.auth.checking}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-screen bg-background">
@@ -137,6 +206,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <Brand />
         </div>
         <NavList />
+        <UserPanel />
         <EngineStatus />
       </aside>
 
@@ -175,6 +245,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Brand />
           </div>
           <NavList onNavigate={() => setNavOpen(false)} />
+          <UserPanel />
           <EngineStatus />
         </SheetContent>
       </Sheet>

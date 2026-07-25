@@ -74,6 +74,16 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 - **配置热生效**：管理端变更应用/规则/规则集/设置后，API 路由经 `src/lib/waf/reload.ts` 回环调用网关 `POST /__waf/reload`，即时失效网关进程内三层缓存（应用目录/规则编译/平台设置，`store.ts` 各带 15s TTL 兜底最终一致）。网关每请求经 `loadAppDirectory` 路由、`loadWafSettings` 读取引擎总开关（`engine_mode=off` 时旁路检测仅代理+记录）。
 - **内部端点鉴权**：`/__waf/inspect`、`/__waf/reload` 由 `isInternalAuthorized` 把关——配置 `WAF_INTERNAL_TOKEN` 时校验 `X-WAF-Internal-Token` 请求头（compose 双服务跨容器调用），未配置时仅允许回环。
 
+## 认证与用户体系（T2 角色分级）
+
+- **方案**：Supabase Auth（邮箱+密码，`external_email_enabled=true`）+ 业务侧 `user_profiles`（role=admin/analyst、status=active/disabled、last_login_at）+ `security_logs`（认证与账号管理审计）。
+- **登录态**：前端 Supabase session（`sb-*-auth-token` localStorage 键）的 access_token 放 `x-session` header；`src/lib/auth/client.tsx` AuthProvider 全局 fetch 拦截自动注入并对 `/api/` 的 401 跳 `/login`。
+- **API 鉴权**：`src/middleware.ts`（**nodejs runtime**）统一拦截 `/api/*`——公开路径仅 `/api/supabase-config`、`/api/auth/*`；其余经 `guard.ts resolveAuth` 验证 token+profile（15s 内存缓存），无效返回 401。`/api/admin/*` 路由内 `requireAdmin` 二次校验（403）。
+- **会话同步**：`POST /api/auth/session` 验证 token → upsert user_profiles（首个用户自动 admin，记 register）→ 记 login_success → 返回 profile；status=disabled 返回 403。
+- **用户管理**：`GET /api/admin/users`、`PATCH /api/admin/users/[id]`（role/status，禁止操作自己，操作记 security_logs）；`GET /api/admin/security-logs`（event/q/分页）。前端 `/users`、`/security-logs` 页（导航仅 admin 可见）。
+- **DEV 测试账号**：`dev-seed.ts` 仅 `COZE_PROJECT_ENV=DEV` 时启动创建 dev_admin@coze.dev(admin)/dev_user@coze.dev(analyst)，随机密码打印在 app.log；PROD 不启用。
+- **登录页**：`/login`（Tabs 登录/注册，icon 取 auth 配置 icon_url）；AppShell 对 `/login` 直通渲染，其余页面守卫（无会话跳 /login）。
+
 ## AI 工具体系（chat 助手）
 
 - **协议**：提示词约定模型输出 ```tool_call JSON 块；`orchestrator.ts` 解析执行，读工具自动回注（限轮次），最终 stream 回答；SSE 事件类型 `session/delta/tool/confirmation_required/done/error`。

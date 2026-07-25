@@ -2,6 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 import { AppShell } from "@/components/app-shell";
 import { I18nProvider } from "@/lib/i18n";
+import { SupabaseConfigProvider } from "@/lib/supabase-config-inject";
+import { AuthProvider } from "@/lib/auth/client";
 import { Toaster } from "@/components/ui/sonner";
 
 export const metadata: Metadata = {
@@ -19,7 +21,11 @@ export default function RootLayout({
     <html lang="zh-CN" className="dark">
       <body className="antialiased">
         <I18nProvider>
-          <AppShell>{children}</AppShell>
+          <SupabaseConfigProvider>
+            <AuthProvider>
+              <AppShell>{children}</AppShell>
+            </AuthProvider>
+          </SupabaseConfigProvider>
           <Toaster position="top-right" theme="dark" />
         </I18nProvider>
       </body>
