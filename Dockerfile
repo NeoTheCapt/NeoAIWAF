@@ -7,14 +7,14 @@
 ########## 阶段 1：依赖安装 ##########
 FROM node:24-alpine AS deps
 WORKDIR /app
-RUN corepack enable && corepack prepare pnpm@9.0.0 --activate
+RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
 ########## 阶段 2：构建 ##########
 FROM node:24-alpine AS builder
 WORKDIR /app
-RUN corepack enable && corepack prepare pnpm@9.0.0 --activate
+RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 # 与 scripts/build.sh 保持一致：Next 生产构建 + 自定义进程入口 tsup 打包
@@ -34,7 +34,7 @@ ENV NODE_ENV=production \
     WAF_TLS_ENABLED=true
 
 RUN apk add --no-cache openssl libcap \
-  && corepack enable && corepack prepare pnpm@9.0.0 --activate \
+  && corepack enable && corepack prepare pnpm@9.15.9 --activate \
   && addgroup -S aegis && adduser -S aegis -G aegis
 
 COPY package.json pnpm-lock.yaml ./

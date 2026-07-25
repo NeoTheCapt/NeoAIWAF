@@ -16,8 +16,7 @@ tmp
 .env.*
 !.env.example
 
-# 容器化自身
+# 容器化自身（注意：docker/entrypoint.sh 与 docker/gateway/ 是镜像构建所需文件，禁止排除）
 Dockerfile
 .dockerignore
 docker-compose.yml
-docker/entrypoint.sh
