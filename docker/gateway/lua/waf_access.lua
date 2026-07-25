@@ -1,4 +1,4 @@
--- Aegis WAF access 阶段：同步调用 Node 检测服务（/__waf/inspect），按决策路由
+-- NeoAIWAF WAF access 阶段：同步调用 Node 检测服务（/__waf/inspect），按决策路由
 -- 决策语义：
 --   allow / detect  -> 设置 $waf_upstream，nginx 直接代理业务上游
 --   block           -> 输出 WAF 拦截页（HTML 由检测服务生成）

@@ -1,6 +1,6 @@
 # 项目上下文
 
-Aegis WAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式接入应用的 AI Web 应用防火墙平台。
+NeoAIWAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式接入应用的 AI Web 应用防火墙平台。
 
 ### 版本技术栈
 
@@ -75,11 +75,11 @@ Aegis WAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式�
 ## 容器化部署
 
 - **两种形态**：
-  - **compose 高性能模式（推荐）**：`docker-compose.yml` 双服务——`gateway`(OpenResty，映射 80/443) + `app`(Node 三服务，5000 管理后台对外，5100/5200 容器内)。TLS 在 gateway 终止；证书由 app 容器 entrypoint 生成到共享卷 `aegis-tls`（gateway 启动时等待证书就绪）。
-  - **all-in-one 单容器（简易）**：根 `Dockerfile` 直跑，Node 网关直开 80/443（`WAF_TLS_ENABLED=true` 自带 HTTPS），`docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env aegis-waf`。
+  - **compose 高性能模式（推荐）**：`docker-compose.yml` 双服务——`gateway`(OpenResty，映射 80/443) + `app`(Node 三服务，5000 管理后台对外，5100/5200 容器内)。TLS 在 gateway 终止；证书由 app 容器 entrypoint 生成到共享卷 `neoaiwaf-tls`（gateway 启动时等待证书就绪）。
+  - **all-in-one 单容器（简易）**：根 `Dockerfile` 直跑，Node 网关直开 80/443（`WAF_TLS_ENABLED=true` 自带 HTTPS），`docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env neoaiwaf`。
 - **端口**：all-in-one 容器内网关 HTTP=80、HTTPS=443（`WAF_GATEWAY_PORT`/`WAF_GATEWAY_TLS_PORT`）；compose 模式 app 容器内 5100/5200（编排覆盖），管理后台 5000。演示下游 `WAF_DEMO_ENABLED=false` 可关。
 - **TLS**：证书经 `WAF_TLS_CERT_FILE`/`WAF_TLS_KEY_FILE`（/可选 `WAF_TLS_CA_FILE`）挂载，缺失时 entrypoint 自动生成自签名证书（`/app/tls`，证书生成与 TLS 启用解耦）；`WAF_TLS_REDIRECT_HTTP=true` 开启 80→443 跳转（all-in-one 模式）。沙箱开发默认不启用 TLS。
-- **非 root 运行**：镜像内 `setcap cap_net_bind_service` 授权 node 绑定特权端口，进程以 `aegis` 用户运行。
+- **非 root 运行**：镜像内 `setcap cap_net_bind_service` 授权 node 绑定特权端口，进程以 `neoaiwaf` 用户运行。
 - **运行**：`cp .env.example .env` 填密钥（COZE_SUPABASE_*、COZE_WORKLOAD_IDENTITY_API_KEY、COZE_INTEGRATION_MODEL_BASE_URL，可选 WAF_INTERNAL_TOKEN）→ `docker compose up -d --build`。
 - 容器内 `COZE_PROJECT_ENV=PROD`（Next 生产模式）；健康检查 `GET /__waf/health`。
 
@@ -108,5 +108,5 @@ Aegis WAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式�
 ## 验证
 
 - 所有检查与接口测试必须经 `test_run` 执行（自动跑 `pnpm lint --quiet` / `pnpm ts-check`）。注意：`test_run` 会把 `localhost:<任意端口>` 重写为主端口 5000，网关（5100）/下游（5200）的端口级验证需用 exec_shell 直连 `127.0.0.1:5100`。
-- 关键回归用例（网关 5100 端口）：`/demo/api/products?q=1%27%20OR%20%271%27%3D%271` 应返回 403；`?q=phone` 应返回 200；`Host: demo-shop.aegis.local` 直接访问 `/api/products` 应命中域名路由。
+- 关键回归用例（网关 5100 端口）：`/demo/api/products?q=1%27%20OR%20%271%27%3D%271` 应返回 403；`?q=phone` 应返回 200；`Host: demo-shop.neoaiwaf.local` 直接访问 `/api/products` 应命中域名路由。
 - 公网网关域名上发起攻击载荷会被沙箱边缘代理拦截（444），属平台行为，不代表 WAF 失效。

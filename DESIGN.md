@@ -1,4 +1,4 @@
-# DESIGN.md — Aegis AI WAF 平台
+# DESIGN.md — NeoAIWAF 平台
 
 ## 气质与意象
 

@@ -23,7 +23,7 @@ export function blockPage(requestId: string, ruleName: string, ruleId: number): 
     <h1>请求已被 Web 应用防火墙拦截</h1>
     <p>命中防护规则：<b>#${ruleId} ${ruleName}</b></p>
     <p>您的请求被识别为潜在攻击行为。如确认为误判，请联系站点安全管理员并提供请求 ID。</p>
-    <div class="meta">Request-ID: ${requestId}<br/>Protected by <span class="brand">Aegis AI WAF</span></div>
+    <div class="meta">Request-ID: ${requestId}<br/>Protected by <span class="brand">NeoAIWAF</span></div>
   </div>
 </body>
 </html>`;

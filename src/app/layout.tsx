@@ -4,7 +4,7 @@ import { AppShell } from "@/components/app-shell";
 import { Toaster } from "@/components/ui/sonner";
 
 export const metadata: Metadata = {
-  title: "Aegis AI WAF · 智能 Web 应用防火墙",
+  title: "NeoAIWAF · 智能 Web 应用防火墙",
   description:
     "基于 ModSecurity 引擎与 AI 增强的 Web 应用防火墙平台：反代接入、规则管理、日志审计、AI 分析",
 };

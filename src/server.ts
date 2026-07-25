@@ -11,8 +11,8 @@ const port = parseInt(process.env.PORT || '5000', 10);
 /** 从环境变量加载 TLS 证书材料（容器部署 443 端口；未配置则仅 HTTP） */
 function loadGatewayTls(): GatewayStartOptions['tls'] | undefined {
   if (process.env.WAF_TLS_ENABLED !== 'true') return undefined;
-  const certFile = process.env.WAF_TLS_CERT_FILE || '/etc/aegis/tls/tls.crt';
-  const keyFile = process.env.WAF_TLS_KEY_FILE || '/etc/aegis/tls/tls.key';
+  const certFile = process.env.WAF_TLS_CERT_FILE || '/etc/neoaiwaf/tls/tls.crt';
+  const keyFile = process.env.WAF_TLS_KEY_FILE || '/etc/neoaiwaf/tls/tls.key';
   const caFile = process.env.WAF_TLS_CA_FILE;
   if (!existsSync(certFile) || !existsSync(keyFile)) {
     console.warn(`[waf-gateway] WAF_TLS_ENABLED=true 但证书文件缺失（${certFile}/${keyFile}），跳过 HTTPS 监听`);

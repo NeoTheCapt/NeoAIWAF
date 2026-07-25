@@ -188,7 +188,7 @@ export default function ChatPage() {
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="mb-1 font-mono text-[10.5px] uppercase tracking-widest text-muted-foreground">
-                    {m.role === "assistant" ? "Aegis AI" : "You"}
+                    {m.role === "assistant" ? "NeoAI" : "You"}
                   </div>
                   {m.role === "assistant" ? (
                     <div

@@ -175,7 +175,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
   if (url.pathname === "/__waf/health") {
-    sendJson(res, 200, { status: "ok", engine: "aegis", time: new Date().toISOString() });
+    sendJson(res, 200, { status: "ok", engine: "neoaiwaf", time: new Date().toISOString() });
     return;
   }
 
@@ -329,7 +329,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
   });
   responseHeaders["x-waf-request-id"] = requestId;
-  responseHeaders["x-waf-engine"] = "aegis";
+  responseHeaders["x-waf-engine"] = "neoaiwaf";
   res.writeHead(upstreamResponse.status, responseHeaders);
   if (upstreamResponse.body) {
     Readable.fromWeb(upstreamResponse.body as import("stream/web").ReadableStream).pipe(res);
@@ -532,7 +532,7 @@ export function startGatewayServer(
     console.error("[waf-gateway] 服务错误:", err);
   });
   server.listen(port, () => {
-    console.log(`[waf-gateway] Aegis WAF 网关已启动: http://0.0.0.0:${port}`);
+    console.log(`[waf-gateway] NeoAIWAF 网关已启动: http://0.0.0.0:${port}`);
   });
 
   if (options.tls) {
@@ -546,7 +546,7 @@ export function startGatewayServer(
       console.error("[waf-gateway] HTTPS 服务错误:", err);
     });
     httpsServer.listen(tlsPort, () => {
-      console.log(`[waf-gateway] Aegis WAF 网关 HTTPS 已启动: https://0.0.0.0:${tlsPort}`);
+      console.log(`[waf-gateway] NeoAIWAF 网关 HTTPS 已启动: https://0.0.0.0:${tlsPort}`);
     });
   }
 }

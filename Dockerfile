@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
-# Aegis WAF all-in-one 镜像：
+# NeoAIWAF all-in-one 镜像：
 #   单容器内运行 管理后台(5000) + WAF 网关(80/443) + 演示下游(5200, 仅回环)
-#   构建:  docker build -t aegis-waf .
-#   运行:  docker run -d --name aegis -p 80:80 -p 443:443 -p 5000:5000 --env-file .env aegis-waf
+#   构建:  docker build -t neoaiwaf .
+#   运行:  docker run -d --name neoaiwaf -p 80:80 -p 443:443 -p 5000:5000 --env-file .env neoaiwaf
 
 ########## 阶段 1：依赖安装 ##########
 FROM node:24-alpine AS deps
@@ -35,7 +35,7 @@ ENV NODE_ENV=production \
 
 RUN apk add --no-cache openssl libcap \
   && corepack enable && corepack prepare pnpm@9.15.9 --activate \
-  && addgroup -S aegis && adduser -S aegis -G aegis
+  && addgroup -S neoaiwaf && adduser -S neoaiwaf -G neoaiwaf
 
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile --prod
@@ -45,17 +45,17 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/next.config.ts ./next.config.ts
 COPY --from=builder /app/tsconfig.json ./tsconfig.json
-COPY docker/entrypoint.sh /usr/local/bin/aegis-entrypoint.sh
+COPY docker/entrypoint.sh /usr/local/bin/neoaiwaf-entrypoint.sh
 
 # 非 root 运行；setcap 授权 node 绑定 80/443 特权端口；/app/tls 存放自签名证书（可挂载卷持久化）
-RUN chmod +x /usr/local/bin/aegis-entrypoint.sh \
+RUN chmod +x /usr/local/bin/neoaiwaf-entrypoint.sh \
   && setcap 'cap_net_bind_service=+ep' "$(readlink -f "$(command -v node)")" \
-  && mkdir -p /app/tls && chown -R aegis:aegis /app/tls
+  && mkdir -p /app/tls && chown -R neoaiwaf:neoaiwaf /app/tls
 
-USER aegis
+USER neoaiwaf
 EXPOSE 80 443 5000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
   CMD wget -q -O /dev/null "http://127.0.0.1:${WAF_GATEWAY_PORT}/__waf/health" || exit 1
 
-ENTRYPOINT ["aegis-entrypoint.sh"]
+ENTRYPOINT ["neoaiwaf-entrypoint.sh"]

@@ -1,4 +1,4 @@
-# Aegis WAF 高性能编排（推荐生产形态）
+# NeoAIWAF 高性能编排（推荐生产形态）
 # 拓扑：client -> gateway(OpenResty 80/443, TLS 终止 + WAF 决策路由)
 #                  |-- access 阶段回环调用 app:5100/__waf/inspect 获取检测决策
 #                  |-- 放行后直接代理业务上游（流量不经 Node 转发）
@@ -12,8 +12,8 @@ services:
     build:
       context: .
       dockerfile: docker/gateway/Dockerfile
-    image: aegis-waf-gateway:latest
-    container_name: aegis-gateway
+    image: neoaiwaf-gateway:latest
+    container_name: neoaiwaf-gateway
     ports:
       - "80:80"     # WAF 接入层 HTTP
       - "443:443"   # WAF 接入层 HTTPS（TLS 终止 + HTTP/2）
@@ -22,7 +22,7 @@ services:
       WAF_INTERNAL_TOKEN: "${WAF_INTERNAL_TOKEN:-}"
     volumes:
       # 与 app 容器共享 TLS 证书（app 首次启动自动生成自签名证书；放置生产证书即被加载）
-      - aegis-tls:/etc/nginx/tls:ro
+      - neoaiwaf-tls:/etc/nginx/tls:ro
     depends_on:
       - app
     restart: unless-stopped
@@ -30,8 +30,8 @@ services:
   # ---- 应用服务：管理后台(5000) + WAF 检测服务(5100) + 演示下游(5200，可关) ----
   app:
     build: .
-    image: aegis-waf:latest
-    container_name: aegis-app
+    image: neoaiwaf:latest
+    container_name: neoaiwaf-app
     ports:
       - "5000:5000"   # 管理后台控制台（按需对外；内网使用可删除此行）
     env_file:
@@ -46,8 +46,8 @@ services:
       WAF_UPSTREAM_LOOPBACK_ALIAS: "app"
       WAF_INTERNAL_TOKEN: "${WAF_INTERNAL_TOKEN:-}"
     volumes:
-      - aegis-tls:/app/tls
+      - neoaiwaf-tls:/app/tls
     restart: unless-stopped
 
 volumes:
-  aegis-tls:
+  neoaiwaf-tls:

@@ -236,13 +236,13 @@ const SEED_RULES: SeedRule[] = [
 ];
 
 // 种子版本：内置规则修复或扩充时递增，触发已有环境重铺内置规则
-const SEED_VERSION = "5";
+const SEED_VERSION = "6";
 
 /** 演示应用种子定义（独立域名 + 独立下游反代端口） */
 export const DEMO_APP_SEED = {
   name: "DemoShop 演示商城",
   slug: "demo",
-  domain: "demo-shop.aegis.local",
+  domain: "demo-shop.neoaiwaf.local",
   upstreamUrl: `http://127.0.0.1:${process.env.WAF_DEMO_PORT || 5200}`,
   description: "独立部署的演示业务站点（下游上游服务），经 WAF 网关按域名/slug 接入。",
 };

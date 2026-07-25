@@ -38,7 +38,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <div>
             <div className="text-[13px] font-semibold tracking-wide text-foreground">
-              AEGIS AI WAF
+              NEOAIWAF
             </div>
             <div className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
               ModSecurity Engine

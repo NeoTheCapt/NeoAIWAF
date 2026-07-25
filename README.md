@@ -1,4 +1,4 @@
-# Aegis WAF
+# NeoAIWAF
 
 基于 ModSecurity 规则引擎理念、以反向代理方式接入应用的 **AI Web 应用防火墙（WAF）平台**。内置 SecRule 兼容检测引擎、多版本规则集管理、完整日志体系，并深度融合 AI 能力（审计报告、规则生成、安全助手）。
 
@@ -48,8 +48,8 @@ docker compose up -d --build
 ### 方式二：all-in-one 单容器（简易）
 
 ```bash
-docker build -t aegis-waf .
-docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env aegis-waf
+docker build -t neoaiwaf .
+docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env neoaiwaf
 ```
 
 Node 网关直接监听 80/443（`WAF_TLS_REDIRECT_HTTP=true` 可开 80→443 跳转）。

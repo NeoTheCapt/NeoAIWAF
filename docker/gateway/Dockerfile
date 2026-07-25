@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ============================================================
-# Aegis WAF — 高性能接入层（OpenResty / nginx + Lua）
+# NeoAIWAF — 高性能接入层（OpenResty / nginx + Lua）
 # 职责：80/443 流量入口、TLS 终止、HTTP/2、gzip、连接复用；
 #       access 阶段同步调用 WAF 检测服务（/__waf/inspect），
 #       按决策直接代理上游或返回拦截页（流量不再经 Node 转发）。

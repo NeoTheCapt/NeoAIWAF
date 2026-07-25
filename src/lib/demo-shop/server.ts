@@ -63,7 +63,7 @@ ${opts.extra ?? ""}</div>
 }
 
 const PRODUCTS = [
-  { id: 1, name: "Aegis 机械键盘", price: 499 },
+  { id: 1, name: "NeoAI 机械键盘", price: 499 },
   { id: 2, name: "Sentinel 降噪耳机", price: 1299 },
   { id: 3, name: "Phantom 游戏鼠标", price: 329 },
   { id: 4, name: "Vault 移动固态硬盘", price: 759 },
