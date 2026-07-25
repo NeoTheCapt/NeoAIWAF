@@ -51,17 +51,17 @@ function sendHtml(res: ServerResponse, status: number, html: string, extraHeader
   res.end(html);
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readBody(req: IncomingMessage, maxBytes: number = MAX_BODY_BYTES): Promise<string> {
   const method = req.method ?? "GET";
   if (["GET", "HEAD", "OPTIONS"].includes(method)) return "";
   const contentLength = parseInt(String(req.headers["content-length"] ?? "0"), 10);
-  if (contentLength > MAX_BODY_BYTES) return "";
+  if (contentLength > maxBytes) return "";
   const chunks: Buffer[] = [];
   let received = 0;
   for await (const chunk of req) {
     const buf = chunk as Buffer;
     received += buf.length;
-    if (received > MAX_BODY_BYTES) return "";
+    if (received > maxBytes) return "";
     chunks.push(buf);
   }
   return Buffer.concat(chunks).toString("utf-8");
@@ -74,16 +74,16 @@ interface RouteMatch {
 }
 
 /** 经缓存应用目录解析路由（管理端变更后通过 /__waf/reload 即时刷新，兜底 15s TTL） */
-async function resolveRoute(req: IncomingMessage, url: URL): Promise<RouteMatch | null> {
+async function resolveRouteFromParts(hostHeader: string, pathname: string): Promise<RouteMatch | null> {
   const directory = await loadAppDirectory();
   // 1. Host 域名匹配（剥离端口）
-  const host = String(req.headers.host ?? "").split(":")[0].toLowerCase();
+  const host = hostHeader.split(":")[0].toLowerCase();
   if (host) {
     const byDomain = directory.byDomain.get(host);
     if (byDomain) return { app: byDomain, prefix: "" };
   }
   // 2. slug 路径回退（沙箱预览）
-  const segment = url.pathname.split("/")[1] ?? "";
+  const segment = pathname.split("/")[1] ?? "";
   if (segment) {
     const bySlug = directory.bySlug.get(segment);
     if (bySlug) return { app: bySlug, prefix: `/${segment}` };
@@ -91,9 +91,81 @@ async function resolveRoute(req: IncomingMessage, url: URL): Promise<RouteMatch 
   return null;
 }
 
+async function resolveRoute(req: IncomingMessage, url: URL): Promise<RouteMatch | null> {
+  return resolveRouteFromParts(String(req.headers.host ?? ""), url.pathname);
+}
+
 function isLoopback(addr: string | undefined): boolean {
   if (!addr) return false;
   return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+/** 内部端点（/__waf/inspect、/__waf/reload）鉴权：配置 WAF_INTERNAL_TOKEN 时校验请求头，否则仅允许回环 */
+function isInternalAuthorized(req: IncomingMessage): boolean {
+  const token = process.env.WAF_INTERNAL_TOKEN;
+  if (token) return req.headers["x-waf-internal-token"] === token;
+  return isLoopback(req.socket.remoteAddress);
+}
+
+interface WafContextParts {
+  method: string;
+  restPath: string;
+  queryString: string;
+  headers: Record<string, string>;
+  bodyText: string;
+  clientIp: string;
+}
+
+/** 构造统一的 WAF 检测上下文（网关代理路径与 /__waf/inspect 检测端点共用） */
+function buildWafContext(parts: WafContextParts): WafRequestContext {
+  const cookies: Record<string, string> = {};
+  for (const pair of (parts.headers["cookie"] ?? "").split(";")) {
+    const idx = pair.indexOf("=");
+    if (idx > 0) cookies[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
+  }
+  const contentType = parts.headers["content-type"] ?? "";
+  return {
+    method: parts.method,
+    path: parts.restPath,
+    queryString: parts.queryString,
+    requestUri: parts.queryString ? `${parts.restPath}?${parts.queryString}` : parts.restPath,
+    args: buildArgs(parts.queryString, contentType, parts.bodyText),
+    headers: parts.headers,
+    cookies,
+    bodyText: parts.bodyText,
+    remoteAddr: parts.clientIp,
+  };
+}
+
+interface RuleEvaluation {
+  blocked: boolean;
+  blockStatus: number;
+  matches: RuleMatch[];
+}
+
+/** 执行规则检测（引擎总开关 engine_mode=off 时旁路检测，放行仅记录） */
+async function evaluateWithRules(app: ProtectedApp, wafCtx: WafRequestContext): Promise<RuleEvaluation> {
+  try {
+    const settings = await loadWafSettings();
+    if (settings.engineMode !== "on") {
+      return { blocked: false, blockStatus: 403, matches: [] };
+    }
+    const ruleSetId = await resolveRuleSetId(app.rule_set_id);
+    if (!ruleSetId) return { blocked: false, blockStatus: 403, matches: [] };
+    const { ruleChains } = await loadCompiledRules(ruleSetId);
+    const result = evaluateRequest(wafCtx, ruleChains);
+    return { blocked: result.blocked, blockStatus: result.status, matches: result.matches };
+  } catch (err) {
+    console.error(`[waf-gateway] 规则评估失败: ${err instanceof Error ? err.message : String(err)}`);
+    return { blocked: false, blockStatus: 403, matches: [] };
+  }
+}
+
+/** 解析应用上游基地址（支持 {PORT} 占位符） */
+function resolveUpstreamBase(app: ProtectedApp): string {
+  return app.upstream_url
+    .replace(/\{PORT\}/g, process.env.DEPLOY_RUN_PORT || "5000")
+    .replace(/\/$/, "");
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -107,10 +179,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  // 内部热生效端点：管理端变更应用/规则/设置后调用，立即失效进程内全部缓存（仅允许本机回环）
+  // 外置检测端点：供 OpenResty/nginx 接入层调用（高性能部署模式）
+  if (url.pathname === "/__waf/inspect") {
+    await handleInspect(req, res);
+    return;
+  }
+
+  // 内部热生效端点：管理端变更应用/规则/设置后调用，立即失效进程内全部缓存
   if (url.pathname === "/__waf/reload") {
-    if (!isLoopback(req.socket.remoteAddress)) {
-      sendJson(res, 403, { error: "仅允许本机调用" });
+    if (!isInternalAuthorized(req)) {
+      sendJson(res, 403, { error: "仅允许内部调用" });
       return;
     }
     invalidateRuleCache();
@@ -147,47 +225,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     req.socket.remoteAddress ||
     "127.0.0.1";
   const userAgent = headers["user-agent"] ?? "";
-
-  const cookies: Record<string, string> = {};
-  for (const pair of (headers["cookie"] ?? "").split(";")) {
-    const idx = pair.indexOf("=");
-    if (idx > 0) cookies[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
-  }
-
   const bodyText = await readBody(req);
-  const contentType = headers["content-type"] ?? "";
 
-  const wafCtx: WafRequestContext = {
-    method,
-    path: restPath,
-    queryString,
-    requestUri: queryString ? `${restPath}?${queryString}` : restPath,
-    args: buildArgs(queryString, contentType, bodyText),
-    headers,
-    cookies,
-    bodyText,
-    remoteAddr: clientIp,
-  };
+  const wafCtx = buildWafContext({ method, restPath, queryString, headers, bodyText, clientIp });
 
-  // ---- 规则检测（引擎总开关 engine_mode=off 时旁路检测，仅代理+记录） ----
-  let blocked = false;
-  let blockStatus = 403;
-  let matches: RuleMatch[] = [];
-  try {
-    const settings = await loadWafSettings();
-    if (settings.engineMode === "on") {
-      const ruleSetId = await resolveRuleSetId(app.rule_set_id);
-      if (ruleSetId) {
-        const { ruleChains } = await loadCompiledRules(ruleSetId);
-        const result = evaluateRequest(wafCtx, ruleChains);
-        blocked = result.blocked;
-        blockStatus = result.status;
-        matches = result.matches;
-      }
-    }
-  } catch (err) {
-    console.error(`[waf-gateway] 规则评估失败: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  // ---- 规则检测 ----
+  const { blocked, blockStatus, matches } = await evaluateWithRules(app, wafCtx);
 
   const firstMatch = matches[0] ?? null;
   const isDetectionMode = app.mode === "detection";
@@ -218,9 +261,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   // ---- 转发下游上游应用 ----
-  const upstreamBase = app.upstream_url
-    .replace(/\{PORT\}/g, process.env.DEPLOY_RUN_PORT || "5000")
-    .replace(/\/$/, "");
+  const upstreamBase = resolveUpstreamBase(app);
   const upstreamUrl = upstreamBase + wafCtx.requestUri;
 
   const forwardHeaders = new Headers();
@@ -295,6 +336,144 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   } else {
     res.end();
   }
+}
+
+// ---------- /__waf/inspect：外置检测端点（供 nginx/OpenResty 等高性能接入层调用） ----------
+
+interface InspectPayload {
+  request_id?: string;
+  method?: string;
+  uri?: string;
+  host?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  client_ip?: string;
+}
+
+/**
+ * 外置 WAF 检测端点：接入层（OpenResty）回环提交请求要素，返回放行/拦截决策与上游地址。
+ * 响应恒为 HTTP 200，业务决策在 JSON body 的 decision 字段表达：
+ *  - allow / detect：放行（detect 为检测模式命中），附 upstream_url（含剥前缀后路径与 query）
+ *  - block：拦截，附 block.html 拦截页与状态码
+ *  - no_route / unavailable：未匹配应用或应用停用
+ */
+async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  if ((req.method ?? "").toUpperCase() !== "POST") {
+    sendJson(res, 405, { error: "仅支持 POST" });
+    return;
+  }
+  if (!isInternalAuthorized(req)) {
+    sendJson(res, 403, { error: "仅允许内部调用" });
+    return;
+  }
+
+  let payload: InspectPayload;
+  try {
+    const raw = await readBody(req, 2 * MAX_BODY_BYTES);
+    payload = JSON.parse(raw || "{}") as InspectPayload;
+  } catch {
+    sendJson(res, 400, { error: "请求体不是合法 JSON" });
+    return;
+  }
+  if (!payload.uri || typeof payload.uri !== "string") {
+    sendJson(res, 400, { error: "缺少 uri 字段" });
+    return;
+  }
+
+  const startedAt = Date.now();
+  const requestId = payload.request_id || crypto.randomUUID();
+  const method = String(payload.method ?? "GET").toUpperCase();
+  const hostHeader = String(payload.host ?? "");
+  const url = new URL(payload.uri, "http://inspect.internal");
+  const queryString = url.search.startsWith("?") ? url.search.slice(1) : "";
+
+  const headers: Record<string, string> = {};
+  for (const [key, value] of Object.entries(payload.headers ?? {})) {
+    if (typeof value === "string") headers[key.toLowerCase()] = value;
+  }
+  const clientIp = String(payload.client_ip ?? "") || "127.0.0.1";
+  const userAgent = headers["user-agent"] ?? "";
+  const bodyText = typeof payload.body === "string" ? payload.body.slice(0, MAX_BODY_BYTES) : "";
+
+  const route = await resolveRouteFromParts(hostHeader, url.pathname);
+  if (!route) {
+    sendJson(res, 200, { decision: "no_route", request_id: requestId, status: 404 });
+    return;
+  }
+  const { app } = route;
+  if (!app.enabled) {
+    sendJson(res, 200, { decision: "unavailable", request_id: requestId, status: 503, app: { name: app.name } });
+    return;
+  }
+
+  const restPath = route.prefix ? url.pathname.slice(route.prefix.length) || "/" : url.pathname;
+  const wafCtx = buildWafContext({ method, restPath, queryString, headers, bodyText, clientIp });
+  const { blocked, blockStatus, matches } = await evaluateWithRules(app, wafCtx);
+
+  const firstMatch = matches[0] ?? null;
+  const isDetectionMode = app.mode === "detection";
+  const matchedData = firstMatch ? `${firstMatch.variable} => ${firstMatch.matchedValue}` : null;
+  const latencyMs = Date.now() - startedAt;
+  const logBase = {
+    appId: app.id,
+    requestId,
+    clientIp,
+    method,
+    uri: wafCtx.requestUri,
+    userAgent,
+    matchedRuleId: firstMatch?.ruleId ?? null,
+    matchedRuleName: firstMatch?.msg ?? null,
+    category: firstMatch?.category ?? null,
+    severity: firstMatch?.severity ?? null,
+    matchedData,
+    latencyMs,
+  };
+
+  // ---- 拦截（防护模式命中） ----
+  if (blocked && !isDetectionMode) {
+    await writeWafLog({ ...logBase, action: "blocked", statusCode: blockStatus });
+    sendJson(res, 200, {
+      decision: "block",
+      request_id: requestId,
+      block: {
+        status: blockStatus,
+        rule_id: firstMatch?.ruleId ?? 0,
+        msg: firstMatch?.msg ?? "未知规则",
+        html: blockPage(requestId, firstMatch?.msg ?? "未知规则", firstMatch?.ruleId ?? 0),
+      },
+    });
+    return;
+  }
+
+  // ---- 放行 / 检测放行：返回上游地址（接入层直接代理，不再经 Node 转发） ----
+  await writeWafLog({
+    ...logBase,
+    action: matches.length > 0 ? "detected" : "passed",
+    statusCode: null, // 上游响应码由接入层 nginx access log 记录
+  });
+  sendJson(res, 200, {
+    decision: matches.length > 0 ? "detect" : "allow",
+    request_id: requestId,
+    upstream_url: resolveInspectUpstream(app, wafCtx.requestUri),
+    app: { id: app.id, slug: app.slug, mode: app.mode },
+  });
+}
+
+/** inspect 模式上游地址：回环地址按 WAF_UPSTREAM_LOOPBACK_ALIAS 重写（compose 中为 app 容器服务名） */
+function resolveInspectUpstream(app: ProtectedApp, requestUri: string): string {
+  const base = resolveUpstreamBase(app);
+  const alias = process.env.WAF_UPSTREAM_LOOPBACK_ALIAS;
+  if (alias) {
+    try {
+      const u = new URL(base);
+      if (["127.0.0.1", "localhost", "::1", "[::1]"].includes(u.hostname)) {
+        return `${u.protocol}//${alias}${u.port ? `:${u.port}` : ""}${requestUri}`;
+      }
+    } catch {
+      // 非标准 URL 时原样返回
+    }
+  }
+  return base + requestUri;
 }
 
 export interface GatewayTlsMaterial {

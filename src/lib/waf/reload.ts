@@ -10,7 +10,12 @@ export async function triggerGatewayReload(reason: string): Promise<void> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), RELOAD_TIMEOUT_MS);
-    await fetch(url, { method: "POST", signal: controller.signal });
+    const token = process.env.WAF_INTERNAL_TOKEN;
+    await fetch(url, {
+      method: "POST",
+      signal: controller.signal,
+      headers: token ? { "x-waf-internal-token": token } : {},
+    });
     clearTimeout(timer);
   } catch (err) {
     console.warn(
