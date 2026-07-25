@@ -15,6 +15,7 @@ import {
 // ---------------- SSE 事件 ----------------
 
 export type ChatEvent =
+  | { type: "session"; session_id: string }
   | { type: "delta"; content: string }
   | { type: "tool"; name: string; status: "running" | "done" | "error"; summary?: string }
   | { type: "confirmation_required"; confirmation_id: string; tool: string; summary: string; args: Record<string, unknown> }
@@ -58,6 +59,7 @@ ${toolDocs}
 - 用户要求回滚时：先 list_changes 找到目标变更，再 rollback_change
 - 编写 SecRule 时使用引擎支持的子集：变量 ARGS/ARGS_NAMES/REQUEST_URI/REQUEST_FILENAME/QUERY_STRING/REQUEST_BODY/REQUEST_HEADERS/REQUEST_COOKIES/REQUEST_METHOD/REMOTE_ADDR/TX；操作符 @rx @pm @pmFromFile @contains @streq @beginsWith @endsWith @within @gt @ge @lt @eq @detectSQLi @detectXSS @ipMatch；支持 chain、phase、t: 转换与 setvar 计分；pattern 中含双引号或反斜杠必须正确转义
 - 处理误报：分析命中规则后，建议修改规则收窄匹配或补充排除（修改前展示新规则文本）；处理漏报：根据攻击样本编写新覆盖规则
+- 新建规则默认不指定 ruleset_id，系统会自动归入「AI Generated Rules」规则集并统一命名为 AI-<rule_id>；规则 id 使用 1000000-1999999 号段避免与内置/CRS 规则冲突
 - 回答用中文，数据用 markdown 表格或列表组织，规则文本用代码块`;
 }
 

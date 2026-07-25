@@ -29,7 +29,7 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 │   │   │   ├── ai/audit/                # AI 审计报告生成（SSE 流式，保留兼容；审计已并入 chat 模板）
 │   │   │   ├── ai/generate-rule/        # AI 生成 SecRule（invoke + 解析校验）
 │   │   │   ├── audit/                   # 审计报告查询/删除
-│   │   │   ├── chat/ + chat/confirm/    # AI 安全助手（SSE 流式+工具协议）/ 写操作确认执行
+│   │   │   ├── chat/ + chat/confirm/ + chat/sessions/  # AI 安全助手（SSE 流式+工具协议）/ 写操作确认 / 会话持久化
 │   │   │   ├── changes/ + [id]/rollback/# 变更记录查询 / 回滚
 │   │   │   ├── llm-configs/ + [id]/test/# LLM 多 provider 配置 CRUD + 连接测试
 │   │   │   └── logs/[id]/verdict/       # 日志误报/漏报研判标记
@@ -76,9 +76,12 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 
 ## AI 工具体系（chat 助手）
 
-- **协议**：提示词约定模型输出 ```tool_call JSON 块；`orchestrator.ts` 解析执行，读工具自动回注（限轮次），最终 stream 回答；SSE 事件类型 `delta/tool/confirmation_required/done/error`。
+- **协议**：提示词约定模型输出 ```tool_call JSON 块；`orchestrator.ts` 解析执行，读工具自动回注（限轮次），最终 stream 回答；SSE 事件类型 `session/delta/tool/confirmation_required/done/error`。
+- **会话持久化**：`chat_sessions` + `chat_messages`（级联删除，RLS）经 `src/lib/ai/chat-store.ts` 访问；`POST /api/chat` 协议为 `{session_id?, message}`——无 session_id 自动建会话（标题=首条消息截断），上下文从 DB 加载（最近 30 条），user/assistant 最终文本落库（confirmation 挂起轮不落 assistant，confirm 后补落）；`chat/sessions` REST 提供列表/详情/删除；前端 chat 页左侧会话栏（移动端 Sheet 抽屉）。
+- **会话保留**：`chat_retention_days` 设置（默认 7，0=永久），`listSessions`/`chat POST` 惰性清理过期会话；设置页「AI 会话保留」卡片。
+- **AI 规则归集**：`create_rule` 写工具的 `ruleset_id` 可选——缺省时 `resolveAiRuleSetId()` 自动归集到 source='ai' 的「AI Generated Rules」集（不存在则创建、draft 自动激活）；name 缺省统一命名 `AI-<rule_id>`；规则 id 建议 1000000-1999999 号段（提示词约定）；规则页表格含创建时间列 + AI 集内规则显示 AI 徽标。
 - **工具注册表**（`src/lib/ai/tools.ts`）：读 11 个（query_logs/get_log/get_stats/list_apps/get_app/list_rulesets/list_rules/get_rule/get_settings/get_llm_configs/list_changes）+ 写 10 个（create_rule/update_rule/delete_rule/create_app/update_app/delete_app/update_setting/mark_log/save_audit_report/rollback_change）。
-- **写操作确认流**：写工具不直接执行——发 `confirmation_required` 事件挂起（确认项存内存 Map，重启失效）→ 前端确认卡片 → `POST /api/chat/confirm` 执行 → `change_logs` 记录 before/after 快照 → `triggerGatewayReload` 热生效。
+- **写操作确认流**：写工具不直接执行——发 `confirmation_required` 事件挂起（确认项存内存 Map，重启失效）→ 前端确认卡片 → `POST /api/chat/confirm`（可带 session_id 落库总结）执行 → `change_logs` 记录 before/after 快照 → `triggerGatewayReload` 热生效。
 - **回滚**：`POST /api/changes/[id]/rollback` 按快照反向操作（恢复/重建/删除），原记录标 `rolled_back` 并新增一条 rollback 记录。
 - **LLM 配置**：`llm_configs` 表多 provider（coze-default/openai-compatible/anthropic），`provider.ts` 的 `resolveActiveConfig()` 取 is_default+enabled 配置（带缓存，`invalidateLLMConfigCache` 失效）；api_key 返回时脱敏（api_key_masked/has_api_key）。设置页卡片管理 + 连接测试。
 - **审计合并**：审计报告生成已并入 chat prompt 模板（前端模板按钮/`/chat?prompt=` 自动发送），`save_audit_report` 写工具落库；`/api/ai/audit` 旧流式路由保留兼容。

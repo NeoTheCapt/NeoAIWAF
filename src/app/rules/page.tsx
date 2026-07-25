@@ -76,6 +76,7 @@ interface Rule {
   operator: string | null;
   pattern: string | null;
   sec_rule: string;
+  created_at: string;
 }
 
 interface ApiJson<T> {
@@ -505,7 +506,7 @@ export default function RulesPage() {
               </div>
             ) : (
               <div className="overflow-x-auto">
-              <table className="w-full min-w-[760px] text-left">
+              <table className="w-full min-w-[900px] text-left">
                 <thead>
                   <tr className="border-y border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
                     <th className="px-5 py-2 font-medium">{t.rules.tableId}</th>
@@ -513,6 +514,7 @@ export default function RulesPage() {
                     <th className="py-2 font-medium">{t.rules.tableCategory}</th>
                     <th className="py-2 font-medium">{t.rules.tableSeverity}</th>
                     <th className="py-2 font-medium">{t.rules.tableAction}</th>
+                    <th className="py-2 font-medium">{t.rules.tableCreatedAt}</th>
                     <th className="py-2 font-medium">{t.common.status}</th>
                     <th className="py-2 pr-5 text-right font-medium">{t.common.actions}</th>
                   </tr>
@@ -524,7 +526,17 @@ export default function RulesPage() {
                         {rule.rule_id}
                       </td>
                       <td className="max-w-[280px] py-2.5">
-                        <div className="truncate text-[12.5px] text-foreground">{rule.name}</div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[12.5px] text-foreground">{rule.name}</span>
+                          {activeSet?.source === "ai" && (
+                            <Badge
+                              variant="outline"
+                              className="shrink-0 border-phosphor/40 bg-phosphor/10 px-1 py-0 font-mono text-[9px] uppercase text-phosphor"
+                            >
+                              {t.rules.sourceAi}
+                            </Badge>
+                          )}
+                        </div>
                         <div className="mt-0.5 truncate font-mono text-[10.5px] text-muted-foreground">
                           {rule.variables} {rule.operator} {rule.pattern}
                         </div>
@@ -542,6 +554,16 @@ export default function RulesPage() {
                         >
                           {rule.action === "block" ? t.rules.actionBlock : t.rules.actionLog}
                         </span>
+                      </td>
+                      <td className="py-2.5 font-mono text-[11px] whitespace-nowrap text-muted-foreground">
+                        {new Date(rule.created_at).toLocaleString("zh-CN", {
+                          year: "numeric",
+                          month: "2-digit",
+                          day: "2-digit",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          hour12: false,
+                        })}
                       </td>
                       <td className="py-2.5">
                         <StatusDot on={rule.enabled} label={rule.enabled ? t.common.enabled : t.common.disabled} />

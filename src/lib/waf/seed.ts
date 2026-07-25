@@ -482,13 +482,13 @@ async function doSeed(): Promise<void> {
   // 3. CRS 官方原版规则集（基础规则模板，默认）
   const crsRuleSetId = await upsertCrsRuleSet(client);
 
-  // 4. AI 生成规则集（草稿）
+  // 4. AI 生成规则集（AI 助手创建的规则统一归集，是否参与检测由应用绑定决定）
   const { error: aiSetError } = await client.from("rule_sets").insert({
     name: "AI Generated Rules",
-    version: "0.1.0",
+    version: "1.0.0",
     source: "ai",
-    description: "由 AI 规则生成器产出的候选规则集合，验证后可激活使用。",
-    status: "draft",
+    description: "AI 助手创建的规则统一归集于此，命名格式 AI-<rule_id>，可按创建时间排查。绑定到应用后参与检测。",
+    status: "active",
     is_default: false,
   });
   if (aiSetError) throw new Error(`创建 AI 规则集失败: ${aiSetError.message}`);
@@ -513,6 +513,7 @@ async function doSeed(): Promise<void> {
     { key: "anomaly_threshold", value: 5 },
     { key: "ai_audit_enabled", value: true },
     { key: "log_retention_days", value: 30 },
+    { key: "chat_retention_days", value: 7 },
   ]);
   if (settingsError) throw new Error(`写入默认配置失败: ${settingsError.message}`);
   await markSeedVersion(client);

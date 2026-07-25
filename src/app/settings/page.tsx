@@ -26,6 +26,7 @@ interface SettingsState {
   anomaly_threshold: number;
   ai_audit_enabled: boolean;
   log_retention_days: number;
+  chat_retention_days: number;
 }
 
 interface ApiJson<T> {
@@ -50,6 +51,7 @@ export default function SettingsPage() {
         anomaly_threshold: Number(s.anomaly_threshold ?? 15),
         ai_audit_enabled: Boolean(s.ai_audit_enabled ?? true),
         log_retention_days: Number(s.log_retention_days ?? 30),
+        chat_retention_days: Number(s.chat_retention_days ?? 7),
       });
     } else {
       toast.error(json.error ?? t.settings.loadFailed);
@@ -84,6 +86,7 @@ export default function SettingsPage() {
       saveKey("anomaly_threshold", settings.anomaly_threshold),
       saveKey("ai_audit_enabled", settings.ai_audit_enabled),
       saveKey("log_retention_days", settings.log_retention_days),
+      saveKey("chat_retention_days", settings.chat_retention_days),
     ]);
     setSaving(false);
     if (results.every(Boolean)) toast.success(t.settings.saved);
@@ -223,6 +226,25 @@ export default function SettingsPage() {
                 value={settings.log_retention_days}
                 onChange={(e) =>
                   setSettings({ ...settings, log_retention_days: Number(e.target.value) })
+                }
+                className="h-8 w-44 border-input bg-raised font-mono text-[12.5px]"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <Label className="text-[13px]">{t.settings.chatRetentionTitle}</Label>
+                <p className="mt-0.5 text-[12px] text-muted-foreground">
+                  {t.settings.chatRetentionDesc}
+                </p>
+              </div>
+              <Input
+                type="number"
+                min={0}
+                max={365}
+                value={settings.chat_retention_days}
+                onChange={(e) =>
+                  setSettings({ ...settings, chat_retention_days: Number(e.target.value) })
                 }
                 className="h-8 w-44 border-input bg-raised font-mono text-[12.5px]"
               />

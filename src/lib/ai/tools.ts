@@ -30,6 +30,47 @@ export interface PreparedWrite {
   targetId: string | null;
 }
 
+/**
+ * 解析 AI 规则归集目标：默认归入「AI Generated Rules」规则集。
+ * 集不存在则创建；草稿状态自动激活（是否参与检测仍由应用绑定决定）。
+ */
+async function resolveAiRuleSetId(): Promise<string> {
+  const client = getSupabaseClient();
+  const { data: existing, error } = await client
+    .from("rule_sets")
+    .select("id, status")
+    .eq("source", "ai")
+    .neq("status", "archived")
+    .order("created_at", { ascending: true })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(`查询 AI 规则集失败: ${error.message}`);
+  if (existing) {
+    if (existing.status === "draft") {
+      const { error: activateError } = await client
+        .from("rule_sets")
+        .update({ status: "active", updated_at: new Date().toISOString() })
+        .eq("id", existing.id);
+      if (activateError) throw new Error(`激活 AI 规则集失败: ${activateError.message}`);
+    }
+    return existing.id as string;
+  }
+  const { data: created, error: createError } = await client
+    .from("rule_sets")
+    .insert({
+      name: "AI Generated Rules",
+      version: "1.0.0",
+      source: "ai",
+      description: "AI 助手创建的规则统一归集于此，命名格式 AI-<rule_id>，可按创建时间排查。绑定到应用后参与检测。",
+      status: "active",
+      is_default: false,
+    })
+    .select("id")
+    .single();
+  if (createError) throw new Error(`创建 AI 规则集失败: ${createError.message}`);
+  return created.id as string;
+}
+
 // ---------------- 工具清单 ----------------
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
@@ -96,8 +137,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "create_rule",
     kind: "write",
-    description: "在指定规则集中新建一条 ModSecurity SecRule 规则。sec_rule 必须是合法的 SecRule 文本（会被解析校验）",
-    params: `{"ruleset_id": string, "sec_rule": string, "name"?: string, "description"?: string, "severity"?: "critical"|"high"|"medium"|"low", "category"?: string, "action"?: "block"|"log", "enabled"?: boolean}`,
+    description: "新建一条 ModSecurity SecRule 规则（默认归入「AI Generated Rules」规则集并统一命名，便于排查；仅当用户明确要求放入其他规则集时才传 ruleset_id）。sec_rule 必须是合法的 SecRule 文本（会被解析校验），规则 id 请使用 1000000-1999999 号段",
+    params: `{"ruleset_id"?: string, "sec_rule": string, "name"?: string, "description"?: string, "severity"?: "critical"|"high"|"medium"|"low", "category"?: string, "action"?: "block"|"log", "enabled"?: boolean}`,
   },
   {
     name: "update_rule",
@@ -337,10 +378,11 @@ export async function prepareWriteTool(name: string, args: Record<string, unknow
   const client = getSupabaseClient();
   switch (name) {
     case "create_rule": {
-      const rulesetId = String(args.ruleset_id ?? "");
       const secRule = String(args.sec_rule ?? "").trim();
-      if (!rulesetId) throw new Error("缺少 ruleset_id");
       if (!secRule) throw new Error("缺少 sec_rule");
+      // 未指定规则集时统一归入 AI 规则集（写回 args，apply 阶段直接使用）
+      const rulesetId = String(args.ruleset_id ?? "") || (await resolveAiRuleSetId());
+      args.ruleset_id = rulesetId;
       const meta = validateSecRule(secRule);
       const rs = await fetchRow("rule_sets", rulesetId);
       if (!rs) throw new Error("目标规则集不存在");
@@ -514,13 +556,15 @@ export async function applyWriteTool(p: PreparedWrite): Promise<{ changeId: stri
       const secRule = String(args.sec_rule).trim();
       const meta = validateSecRule(secRule);
       const severity = SEVERITIES.includes(String(args.severity ?? "")) ? String(args.severity) : meta.severity;
+      // AI 规则统一命名格式：AI-<rule_id>（未显式命名时）
+      const ruleName = String(args.name ?? `AI-${meta.ruleId}`).slice(0, 255);
       const { data, error } = await client
         .from("waf_rules")
         .insert({
           rule_set_id: String(args.ruleset_id),
           rule_id: meta.ruleId,
-          name: String(args.name ?? meta.name).slice(0, 255),
-          description: String(args.description ?? ""),
+          name: ruleName,
+          description: String(args.description ?? meta.name),
           category: String(args.category ?? meta.category),
           severity,
           action: args.action === "log" ? "log" : meta.action,

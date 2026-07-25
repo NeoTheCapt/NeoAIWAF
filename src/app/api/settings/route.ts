@@ -16,6 +16,7 @@ const EDITABLE_KEYS = new Set([
   "anomaly_threshold",
   "ai_audit_enabled",
   "log_retention_days",
+  "chat_retention_days",
 ]);
 
 export async function GET() {

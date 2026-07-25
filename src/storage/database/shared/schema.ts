@@ -196,6 +196,34 @@ export const llmConfigs = pgTable(
   (table) => [index("llm_configs_is_default_idx").on(table.isDefault)]
 );
 
+// AI 助手会话（历史对话持久化，按 chat_retention_days 惰性清理）
+export const chatSessions = pgTable(
+  "chat_sessions",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().default(sql`gen_random_uuid()`),
+    title: varchar("title", { length: 255 }).notNull().default("新会话"),
+    messageCount: integer("message_count").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("chat_sessions_updated_at_idx").on(table.updatedAt)]
+);
+
+// AI 助手会话消息（仅记录面向用户的 user/assistant 文本，工具过程不回放）
+export const chatMessages = pgTable(
+  "chat_messages",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().default(sql`gen_random_uuid()`),
+    sessionId: varchar("session_id", { length: 36 })
+      .notNull()
+      .references(() => chatSessions.id, { onDelete: "cascade" }),
+    role: varchar("role", { length: 16 }).notNull(), // user | assistant
+    content: text("content").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("chat_messages_session_id_idx").on(table.sessionId)]
+);
+
 // AI 助手写操作变更记录（执行前快照，支持一键回滚）
 export const changeLogs = pgTable(
   "change_logs",
