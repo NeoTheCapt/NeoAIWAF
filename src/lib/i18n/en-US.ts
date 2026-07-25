@@ -13,6 +13,7 @@ export const enUS: Messages = {
     chat: "AI Assistant",
     settings: "Settings",
     engineOnline: "Engine Online",
+    language: "Language",
     menu: "Navigation",
     openMenu: "Open navigation menu",
   },
@@ -380,9 +381,6 @@ export const enUS: Messages = {
     aiToggleDesc: "When off, AI audit and AI rule generation are unavailable",
     retentionTitle: "Log Retention Days",
     retentionDesc: "Maximum retention period for access and block logs",
-    langTitle: "Interface Language",
-    langDesc: "Admin console display language (stored in this browser)",
-    langLabel: "Language / 语言",
   },
   llm: {
     title: "AI Model Configuration",

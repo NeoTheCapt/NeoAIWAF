@@ -123,7 +123,7 @@ docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env neoaiwaf
 
 ## Internationalization
 
-- UI language: **Settings → Language**, Simplified Chinese / English, persisted in the browser
+- UI language: **top of the sidebar navigation**, Simplified Chinese / English, persisted in the browser
 - Language packs live in `src/lib/i18n/`: `zh-CN.ts` is the baseline (type source); `en-US.ts` must stay structurally identical
 - Adding copy: add the key to `zh-CN.ts` first, mirror it in `en-US.ts`, then reference it via the `t` object from `useI18n()`
 

@@ -44,11 +44,39 @@ function Brand() {
   );
 }
 
+function LangSwitch() {
+  const { lang, setLang, t } = useI18n();
+  return (
+    <div
+      role="group"
+      aria-label={t.nav.language}
+      className="mb-2 grid grid-cols-2 gap-1 rounded-md border border-sidebar-border bg-background/60 p-1"
+    >
+      {(["zh-CN", "en-US"] as const).map((l) => (
+        <button
+          key={l}
+          type="button"
+          onClick={() => setLang(l)}
+          className={cn(
+            "rounded px-2 py-1 text-[11px] font-medium transition-colors duration-150",
+            lang === l
+              ? "bg-phosphor/15 text-phosphor"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          {l === "zh-CN" ? "中文" : "EN"}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function NavList({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
   const { t } = useI18n();
   return (
     <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 py-3">
+      <LangSwitch />
       {NAV_ITEMS.map((item) => {
         const active =
           item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);

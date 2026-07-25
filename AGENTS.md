@@ -138,7 +138,7 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 - 前端文案一律走 `useI18n()` 的 `t` 对象，禁止在 JSX 中写死中文/英文。
 - 新增文案 key：先加 `zh-CN.ts`（基线，Messages 类型来源），再镜像到 `en-US.ts`（同构，TS 会强制校验）；占位符用 `{name}` + `fmt()` 插值。
 - 发给 LLM 的 prompt（chat 模板、日志移交）保留中文硬编码，不参与 i18n；API 后端错误信息保持中文。
-- 语言切换入口在设置页，持久化于 localStorage（`neoaiwaf-lang`），默认 zh-CN，挂载后经 useEffect 应用避免 hydration 不一致。
+- 语言切换入口在侧边导航栏顶部（AppShell LangSwitch，桌面侧边栏与移动端抽屉共用），持久化于 localStorage（`neoaiwaf-lang`），默认 zh-CN，挂载后经 useEffect 应用避免 hydration 不一致。
 
 ### 移动端响应式规范
 

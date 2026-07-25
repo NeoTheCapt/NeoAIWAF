@@ -12,6 +12,7 @@ export const zhCN = {
     chat: "AI 安全助手",
     settings: "系统设置",
     engineOnline: "Engine Online",
+    language: "界面语言",
     menu: "导航菜单",
     openMenu: "打开导航菜单",
   },
@@ -369,9 +370,6 @@ export const zhCN = {
     aiToggleDesc: "关闭后 AI 审计、AI 规则生成功能将不可用",
     retentionTitle: "日志保留天数",
     retentionDesc: "访问与拦截日志的最长保留周期",
-    langTitle: "界面语言",
-    langDesc: "管理后台显示语言（保存在本机浏览器）",
-    langLabel: "语言 / Language",
   },
   llm: {
     title: "AI 模型配置",

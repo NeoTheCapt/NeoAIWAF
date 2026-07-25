@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { LLMConfigsCard } from "@/components/waf/llm-configs-card";
-import { useI18n, type Lang } from "@/lib/i18n";
+import { useI18n } from "@/lib/i18n";
 
 interface SettingsState {
   engine_mode: string;
@@ -35,7 +35,7 @@ interface ApiJson<T> {
 }
 
 export default function SettingsPage() {
-  const { t, lang, setLang } = useI18n();
+  const { t } = useI18n();
   const [settings, setSettings] = useState<SettingsState | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -113,27 +113,6 @@ export default function SettingsPage() {
       </PageHeader>
 
       <div className="grid max-w-3xl grid-cols-1 gap-4">
-        <Card className="border-border bg-card">
-          <CardHeader>
-            <CardTitle className="text-[14px]">{t.settings.langTitle}</CardTitle>
-            <CardDescription className="text-[12px]">{t.settings.langDesc}</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="flex items-center justify-between gap-4">
-              <Label className="text-[13px]">{t.settings.langLabel}</Label>
-              <Select value={lang} onValueChange={(v) => setLang(v as Lang)}>
-                <SelectTrigger className="h-8 w-44 border-input bg-raised text-[12.5px]">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent className="border-border bg-popover">
-                  <SelectItem value="zh-CN">简体中文</SelectItem>
-                  <SelectItem value="en-US">English</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </CardContent>
-        </Card>
-
         <LLMConfigsCard />
 
         <Card className="border-border bg-card">
