@@ -1,0 +1,77 @@
+// 日志导出：CSV（最多 5000 行）
+
+import { NextRequest } from "next/server";
+import { buildLogQuery } from "../route";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+function csvEscape(value: unknown): string {
+  const s = value === null || value === undefined ? "" : String(value);
+  if (/[",\n\r]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export async function GET(request: NextRequest) {
+  try {
+    const sp = request.nextUrl.searchParams;
+    const { data, error } = await buildLogQuery(sp)
+      .order("created_at", { ascending: false })
+      .limit(5000);
+    if (error) throw new Error(`导出日志失败: ${error.message}`);
+
+    const headers = [
+      "时间",
+      "动作",
+      "客户端IP",
+      "方法",
+      "URI",
+      "命中规则ID",
+      "命中规则",
+      "分类",
+      "严重级别",
+      "状态码",
+      "耗时ms",
+      "User-Agent",
+      "请求ID",
+    ];
+    const lines = [headers.join(",")];
+    for (const row of data ?? []) {
+      lines.push(
+        [
+          row.created_at,
+          row.action,
+          row.client_ip,
+          row.method,
+          row.uri,
+          row.matched_rule_id,
+          row.matched_rule_name,
+          row.category,
+          row.severity,
+          row.status_code,
+          row.latency_ms,
+          row.user_agent,
+          row.request_id,
+        ]
+          .map(csvEscape)
+          .join(",")
+      );
+    }
+    const csv = "﻿" + lines.join("\r\n");
+    const filename = `waf-logs-${new Date().toISOString().slice(0, 10)}.csv`;
+    return new Response(csv, {
+      status: 200,
+      headers: {
+        "content-type": "text/csv; charset=utf-8",
+        "content-disposition": `attachment; filename="${filename}"`,
+      },
+    });
+  } catch (err) {
+    return new Response(
+      JSON.stringify({ success: false, error: err instanceof Error ? err.message : "导出失败" }),
+      { status: 500, headers: { "content-type": "application/json" } }
+    );
+  }
+}

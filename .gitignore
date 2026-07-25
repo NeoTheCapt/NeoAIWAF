@@ -51,7 +51,8 @@ ehthumbs.db
 output.log
 *.log
 *.log.*
-logs/
+/logs/
+# 注意：日志规则仅匹配根目录，src/app/logs/ 与 src/app/api/logs/ 是 Next.js 路由源码，禁止忽略
 
 # 视频文件
 *.mp4
