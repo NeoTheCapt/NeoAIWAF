@@ -60,6 +60,7 @@ interface RuleSet {
   is_default: boolean;
   rule_count: number;
   enabled_rule_count: number;
+  bound_app_count: number;
 }
 
 interface Rule {
@@ -374,6 +375,8 @@ export default function RulesPage() {
                   </div>
                   <div className="mt-1 font-mono text-[10.5px] text-muted-foreground">
                     {fmt(t.rules.enabledCount, { enabled: s.enabled_rule_count, total: s.rule_count })}
+                    {" · "}
+                    {fmt(t.rules.boundApps, { n: s.bound_app_count ?? 0 })}
                   </div>
                 </button>
               ))

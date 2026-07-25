@@ -200,6 +200,7 @@ export const zhCN = {
     ruleSetsTitle: "规则集版本",
     enabledCount: "{enabled}/{total} 条启用",
     ruleCount: "{total} 条规则",
+    boundApps: "{n} 个应用绑定",
     listTitle: "规则列表",
     activateVersion: "激活此版本",
     makeDefault: "设为默认",

@@ -32,10 +32,22 @@ export async function GET() {
       stats.set(r.rule_set_id, entry);
     }
 
+    // 绑定应用数（protected_apps 无 FK，两步查询后内存聚合）
+    const { data: apps, error: appsError } = await client
+      .from("protected_apps")
+      .select("id, rule_set_id");
+    if (appsError) throw new Error(`统计绑定应用失败: ${appsError.message}`);
+    const boundCount = new Map<string, number>();
+    for (const a of apps ?? []) {
+      if (!a.rule_set_id) continue;
+      boundCount.set(a.rule_set_id, (boundCount.get(a.rule_set_id) ?? 0) + 1);
+    }
+
     const items = (sets ?? []).map((s) => ({
       ...s,
       rule_count: stats.get(s.id)?.total ?? 0,
       enabled_rule_count: stats.get(s.id)?.enabled ?? 0,
+      bound_app_count: boundCount.get(s.id) ?? 0,
     }));
     return ok({ items });
   } catch (err) {

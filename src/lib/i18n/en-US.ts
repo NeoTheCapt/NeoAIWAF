@@ -204,6 +204,7 @@ export const enUS: Messages = {
     ruleSetsTitle: "Rule Set Versions",
     enabledCount: "{enabled}/{total} enabled",
     ruleCount: "{total} rules",
+    boundApps: "{n} bound app(s)",
     listTitle: "Rules",
     activateVersion: "Activate this version",
     makeDefault: "Set as default",
