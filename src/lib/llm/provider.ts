@@ -1,0 +1,283 @@
+// 多 Provider LLM 调用层：平台默认（内置 SDK）/ OpenAI 兼容接口 / Anthropic Messages
+// 所有 provider 统一暴露流式（chatStream）与非流式（chatInvoke）接口
+
+import { NextRequest } from "next/server";
+import { getSupabaseClient } from "@/storage/database/supabase-client";
+import { createLLMClient } from "@/lib/llm";
+
+export type LLMProvider = "coze-default" | "openai-compatible" | "anthropic";
+
+export interface LLMConfigRow {
+  id: string;
+  name: string;
+  provider: LLMProvider;
+  base_url: string | null;
+  api_key: string | null;
+  model: string | null;
+  temperature: number | null;
+  max_tokens: number | null;
+  extra_params: Record<string, unknown> | null;
+  is_default: boolean;
+  enabled: boolean;
+}
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface ChatParams {
+  temperature?: number;
+  maxTokens?: number;
+}
+
+/** 当前生效配置：null 表示平台默认（内置模型服务） */
+export type ActiveLLMConfig = LLMConfigRow | null;
+
+// ---- 生效配置缓存（10s TTL） ----
+let activeCache: { at: number; value: ActiveLLMConfig } | null = null;
+
+export function invalidateLLMConfigCache(): void {
+  activeCache = null;
+}
+
+export async function resolveActiveConfig(): Promise<ActiveLLMConfig> {
+  if (activeCache && Date.now() - activeCache.at < 10_000) return activeCache.value;
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from("llm_configs")
+    .select("*")
+    .eq("enabled", true)
+    .order("is_default", { ascending: false })
+    .order("updated_at", { ascending: false })
+    .limit(1);
+  const row = !error && data && data.length > 0 ? (data[0] as LLMConfigRow) : null;
+  activeCache = { at: Date.now(), value: row };
+  return row;
+}
+
+// ---- SSE 通用解析 ----
+
+async function* iterateSSE(response: Response): AsyncGenerator<string> {
+  if (!response.body) throw new Error("上游响应无数据流");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx: number;
+    while ((idx = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, idx).trimEnd();
+      buffer = buffer.slice(idx + 1);
+      if (line.startsWith("data:")) {
+        const payload = line.slice(5).trim();
+        if (payload) yield payload;
+      }
+    }
+  }
+  if (buffer.trim().startsWith("data:")) {
+    const payload = buffer.trim().slice(5).trim();
+    if (payload) yield payload;
+  }
+}
+
+function upstreamErrorText(status: number, body: string): string {
+  let detail = body.slice(0, 300);
+  try {
+    const parsed = JSON.parse(body) as { error?: { message?: string } | string };
+    if (typeof parsed.error === "string") detail = parsed.error;
+    else if (parsed.error?.message) detail = parsed.error.message;
+  } catch {
+    // 非 JSON 响应，保留原文截断
+  }
+  return `模型接口返回 ${status}：${detail}`;
+}
+
+// ---- OpenAI 兼容协议 ----
+
+function openaiUrl(baseUrl: string, path: string): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  return `${base}${path}`;
+}
+
+async function openaiRequest(
+  row: LLMConfigRow,
+  messages: ChatMessage[],
+  params: ChatParams,
+  stream: boolean
+): Promise<Response> {
+  const body: Record<string, unknown> = {
+    model: row.model ?? "",
+    messages,
+    stream,
+    ...(row.extra_params ?? {}),
+  };
+  if (params.temperature !== undefined) body.temperature = params.temperature;
+  if (params.maxTokens !== undefined) body.max_tokens = params.maxTokens;
+  const response = await fetch(openaiUrl(row.base_url ?? "", "/chat/completions"), {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(row.api_key ? { authorization: `Bearer ${row.api_key}` } : {}),
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) {
+    throw new Error(upstreamErrorText(response.status, await response.text()));
+  }
+  return response;
+}
+
+async function* openaiStream(row: LLMConfigRow, messages: ChatMessage[], params: ChatParams): AsyncGenerator<string> {
+  const response = await openaiRequest(row, messages, params, true);
+  for await (const payload of iterateSSE(response)) {
+    if (payload === "[DONE]") return;
+    try {
+      const data = JSON.parse(payload) as {
+        choices?: { delta?: { content?: string }; message?: { content?: string } }[];
+      };
+      const text = data.choices?.[0]?.delta?.content ?? data.choices?.[0]?.message?.content;
+      if (text) yield text;
+    } catch {
+      // 忽略非 JSON 心跳行
+    }
+  }
+}
+
+async function openaiInvoke(row: LLMConfigRow, messages: ChatMessage[], params: ChatParams): Promise<string> {
+  const response = await openaiRequest(row, messages, params, false);
+  const data = (await response.json()) as { choices?: { message?: { content?: string } }[] };
+  return data.choices?.[0]?.message?.content ?? "";
+}
+
+// ---- Anthropic Messages 协议 ----
+
+async function anthropicRequest(
+  row: LLMConfigRow,
+  messages: ChatMessage[],
+  params: ChatParams,
+  stream: boolean
+): Promise<Response> {
+  const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+  const turns = messages.filter((m) => m.role !== "system");
+  const body: Record<string, unknown> = {
+    model: row.model ?? "",
+    messages: turns,
+    max_tokens: params.maxTokens ?? row.max_tokens ?? 4096,
+    stream,
+    ...(row.extra_params ?? {}),
+  };
+  if (system) body.system = system;
+  if (params.temperature !== undefined) body.temperature = params.temperature;
+  const response = await fetch(openaiUrl(row.base_url ?? "https://api.anthropic.com", "/v1/messages"), {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": row.api_key ?? "",
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) {
+    throw new Error(upstreamErrorText(response.status, await response.text()));
+  }
+  return response;
+}
+
+async function* anthropicStream(row: LLMConfigRow, messages: ChatMessage[], params: ChatParams): AsyncGenerator<string> {
+  const response = await anthropicRequest(row, messages, params, true);
+  for await (const payload of iterateSSE(response)) {
+    try {
+      const data = JSON.parse(payload) as {
+        type?: string;
+        delta?: { type?: string; text?: string };
+      };
+      if (data.type === "content_block_delta" && data.delta?.text) yield data.delta.text;
+      if (data.type === "message_stop") return;
+    } catch {
+      // 忽略非 JSON 行
+    }
+  }
+}
+
+async function anthropicInvoke(row: LLMConfigRow, messages: ChatMessage[], params: ChatParams): Promise<string> {
+  const response = await anthropicRequest(row, messages, params, false);
+  const data = (await response.json()) as { content?: { type: string; text?: string }[] };
+  return (data.content ?? []).filter((b) => b.type === "text").map((b) => b.text ?? "").join("");
+}
+
+// ---- 平台默认（内置 SDK） ----
+
+async function* cozeStream(request: NextRequest, messages: ChatMessage[], params: ChatParams): AsyncGenerator<string> {
+  const client = createLLMClient(request);
+  const stream = client.stream(
+    messages.map((m) => ({ role: m.role, content: m.content })),
+    { temperature: params.temperature }
+  );
+  for await (const chunk of stream) {
+    if (chunk.content) yield chunk.content.toString();
+  }
+}
+
+async function cozeInvoke(request: NextRequest, messages: ChatMessage[], params: ChatParams): Promise<string> {
+  const client = createLLMClient(request);
+  const result = await client.invoke(
+    messages.map((m) => ({ role: m.role, content: m.content })),
+    { temperature: params.temperature }
+  );
+  return result.content?.toString() ?? "";
+}
+
+// ---- 统一入口 ----
+
+export async function chatStream(
+  request: NextRequest,
+  messages: ChatMessage[],
+  params: ChatParams = {}
+): Promise<{ stream: AsyncGenerator<string>; provider: LLMProvider; modelLabel: string }> {
+  const active = await resolveActiveConfig();
+  if (!active) {
+    return { stream: cozeStream(request, messages, params), provider: "coze-default", modelLabel: "平台内置模型" };
+  }
+  const merged: ChatParams = {
+    temperature: params.temperature ?? active.temperature ?? undefined,
+    maxTokens: params.maxTokens ?? active.max_tokens ?? undefined,
+  };
+  if (active.provider === "anthropic") {
+    return { stream: anthropicStream(active, messages, merged), provider: active.provider, modelLabel: `${active.name} (${active.model})` };
+  }
+  return { stream: openaiStream(active, messages, merged), provider: active.provider, modelLabel: `${active.name} (${active.model})` };
+}
+
+export async function chatInvoke(
+  request: NextRequest,
+  messages: ChatMessage[],
+  params: ChatParams = {}
+): Promise<string> {
+  const active = await resolveActiveConfig();
+  if (!active) return cozeInvoke(request, messages, params);
+  const merged: ChatParams = {
+    temperature: params.temperature ?? active.temperature ?? undefined,
+    maxTokens: params.maxTokens ?? active.max_tokens ?? undefined,
+  };
+  if (active.provider === "anthropic") return anthropicInvoke(active, messages, merged);
+  return openaiInvoke(active, messages, merged);
+}
+
+/** 连通性测试：最小化 invoke */
+export async function testConnection(row: LLMConfigRow): Promise<{ ok: boolean; latencyMs: number; reply?: string; error?: string }> {
+  const started = Date.now();
+  try {
+    const messages: ChatMessage[] = [{ role: "user", content: "ping，请回复 pong" }];
+    const params: ChatParams = { maxTokens: 16, temperature: 0 };
+    const reply =
+      row.provider === "anthropic" ? await anthropicInvoke(row, messages, params) : await openaiInvoke(row, messages, params);
+    return { ok: true, latencyMs: Date.now() - started, reply: reply.slice(0, 100) };
+  } catch (err) {
+    return { ok: false, latencyMs: Date.now() - started, error: err instanceof Error ? err.message : "连接失败" };
+  }
+}

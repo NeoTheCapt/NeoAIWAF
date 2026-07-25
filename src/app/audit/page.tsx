@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback, useRef } from "react";
+import { useRouter } from "next/navigation";
 import { Sparkles, FileSearch, Trash2, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/waf/page-header";
@@ -49,10 +50,9 @@ interface ApiJson<T> {
 }
 
 export default function AuditPage() {
+  const router = useRouter();
   const [reports, setReports] = useState<ReportMeta[] | null>(null);
   const [range, setRange] = useState("7d");
-  const [generating, setGenerating] = useState(false);
-  const [streamText, setStreamText] = useState("");
   const [detail, setDetail] = useState<ReportDetail | null>(null);
   const streamRef = useRef<HTMLDivElement>(null);
 
@@ -67,65 +67,19 @@ export default function AuditPage() {
     load();
   }, [load]);
 
-  async function generate() {
-    setGenerating(true);
-    setStreamText("");
-    setDetail(null);
-    try {
-      const res = await fetch("/api/ai/audit", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ range }),
-      });
-      if (!res.ok || !res.body) {
-        const json = (await res.json().catch(() => null)) as ApiJson<never> | null;
-        throw new Error(json?.error ?? `请求失败 HTTP ${res.status}`);
-      }
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let savedId: string | null = null;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split("\n\n");
-        buffer = events.pop() ?? "";
-        for (const evt of events) {
-          const lines = evt.split("\n");
-          const eventLine = lines.find((l) => l.startsWith("event:"));
-          const dataLine = lines.find((l) => l.startsWith("data:"));
-          if (!eventLine || !dataLine) continue;
-          const event = eventLine.slice(6).trim();
-          try {
-            const data = JSON.parse(dataLine.slice(5).trim()) as {
-              text?: string;
-              report_id?: string;
-              message?: string;
-            };
-            if (event === "delta" && data.text) {
-              setStreamText((prev) => prev + data.text);
-            } else if (event === "done" && data.report_id) {
-              savedId = data.report_id;
-            } else if (event === "error") {
-              throw new Error(data.message ?? "生成失败");
-            }
-          } catch (e) {
-            if (e instanceof SyntaxError) continue;
-            throw e;
-          }
-        }
-      }
-      if (savedId) {
-        toast.success("审计报告已生成并归档");
-        await openReport(savedId);
-        load();
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "生成失败");
-    } finally {
-      setGenerating(false);
-    }
+  /** 审计报告生成已并入 AI 助手：携带审计 prompt 模板跳转 */
+  function generate() {
+    const hours = range === "24h" ? 24 : range === "7d" ? 24 * 7 : 24 * 30;
+    const prompt = [
+      `请生成最近 ${hours} 小时的安全审计报告，按以下步骤执行：`,
+      `1. 调用 get_stats 获取统计概览，调用 query_logs（action=blocked，hours=${hours}）分析攻击趋势`,
+      `2. 分析 TOP 攻击类型、来源 IP、目标路径，识别异常行为（扫描、撞库、单一 IP 高频）`,
+      `3. 检查误报线索（同一 IP 反复命中同一规则的疑似正常业务流量）`,
+      `4. 用 list_rulesets / get_settings 评估当前防护配置（规则集覆盖、引擎模式）`,
+      `5. 输出结构化审计报告（概览/攻击态势/异常行为/风险研判/处置建议）`,
+      `6. 报告完成后调用 save_audit_report 保存归档（保存前我会确认）`,
+    ].join("\n");
+    router.push(`/chat?prompt=${encodeURIComponent(prompt)}`);
   }
 
   async function openReport(id: string) {
@@ -133,7 +87,6 @@ export default function AuditPage() {
     const json = (await res.json()) as ApiJson<ReportDetail>;
     if (json.success && json.data) {
       setDetail(json.data);
-      setStreamText("");
     } else {
       toast.error(json.error ?? "加载报告失败");
     }
@@ -151,15 +104,15 @@ export default function AuditPage() {
     }
   }
 
-  const viewingText = detail ? detail.report : streamText;
+  const viewingText = detail?.report ?? "";
 
   return (
     <div>
       <PageHeader
         title="AI 审计"
-        description="AI 对安全事件进行聚合分析、异常行为识别并生成审计报告"
+        description="审计报告已并入 AI 助手（作为内置 prompt 模板），助手调用日志/统计工具分析后生成并归档"
       >
-        <Select value={range} onValueChange={setRange} disabled={generating}>
+        <Select value={range} onValueChange={setRange}>
           <SelectTrigger className="h-8 w-36 border-input bg-raised text-[12.5px]">
             <SelectValue />
           </SelectTrigger>
@@ -171,12 +124,11 @@ export default function AuditPage() {
         </Select>
         <Button
           onClick={generate}
-          disabled={generating}
           size="sm"
           className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
         >
           <Sparkles className="mr-1 h-3.5 w-3.5" />
-          {generating ? "AI 分析中…" : "生成审计报告"}
+          在 AI 助手中生成
         </Button>
       </PageHeader>
 
@@ -245,32 +197,18 @@ export default function AuditPage() {
         <Card className="border-border bg-card xl:col-span-2">
           <CardHeader className="pb-2">
             <CardTitle className="text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
-              {generating
-                ? "AI 正在分析安全事件…"
-                : detail
-                  ? detail.title
-                  : "报告预览"}
+              {detail ? detail.title : "报告预览"}
             </CardTitle>
           </CardHeader>
           <CardContent>
-            {generating && !streamText && (
-              <div className="space-y-2">
-                <Skeleton className="h-4 w-3/4 bg-muted/40" />
-                <Skeleton className="h-4 w-full bg-muted/40" />
-                <Skeleton className="h-4 w-5/6 bg-muted/40" />
-              </div>
-            )}
-            {!generating && !viewingText && (
+            {!viewingText && (
               <div className="flex h-64 flex-col items-center justify-center gap-3 text-[13px] text-muted-foreground">
                 <Sparkles className="h-6 w-6 text-phosphor/50" />
-                点击「生成审计报告」，AI 将分析所选时间范围内的安全事件
+                点击「在 AI 助手中生成」，助手将调用日志/统计工具分析后产出报告并归档
               </div>
             )}
             {viewingText && (
-              <div
-                ref={streamRef}
-                className={cn(generating && "stream-caret", "max-w-none")}
-              >
+              <div ref={streamRef} className="max-w-none">
                 <Markdown content={viewingText} />
               </div>
             )}

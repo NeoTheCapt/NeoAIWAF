@@ -1,0 +1,429 @@
+"use client";
+
+// AI 模型配置卡片：多 Provider（OpenAI 兼容 / Anthropic）管理、连接测试、默认切换
+
+import { useCallback, useEffect, useState } from "react";
+import { Cable, Loader2, Pencil, Plus, Star, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
+
+interface LLMConfig {
+  id: string;
+  name: string;
+  provider: "openai-compatible" | "anthropic";
+  base_url: string | null;
+  model: string | null;
+  temperature: number | null;
+  max_tokens: number | null;
+  is_default: boolean;
+  enabled: boolean;
+  has_api_key: boolean;
+  api_key_masked: string | null;
+}
+
+interface ApiJson<T> {
+  success: boolean;
+  data?: T;
+  error?: string;
+}
+
+/** 常见接口预设：一键填充地址与示例模型 */
+const PRESETS: { label: string; provider: "openai-compatible" | "anthropic"; baseUrl: string; model: string }[] = [
+  { label: "OpenAI", provider: "openai-compatible", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { label: "DeepSeek", provider: "openai-compatible", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { label: "Kimi (Moonshot)", provider: "openai-compatible", baseUrl: "https://api.moonshot.cn/v1", model: "kimi-k2-0905-preview" },
+  { label: "智谱 GLM", provider: "openai-compatible", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4.5-flash" },
+  { label: "通义千问", provider: "openai-compatible", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+  { label: "豆包 (火山方舟)", provider: "openai-compatible", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", model: "doubao-seed-1-6-250615" },
+  { label: "Anthropic Claude", provider: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-20250514" },
+  { label: "Ollama (本地)", provider: "openai-compatible", baseUrl: "http://localhost:11434/v1", model: "qwen3:8b" },
+];
+
+interface FormState {
+  id?: string;
+  name: string;
+  provider: "openai-compatible" | "anthropic";
+  base_url: string;
+  api_key: string;
+  model: string;
+  temperature: string;
+  max_tokens: string;
+  extra_params: string;
+  is_default: boolean;
+}
+
+const EMPTY_FORM: FormState = {
+  name: "",
+  provider: "openai-compatible",
+  base_url: "",
+  api_key: "",
+  model: "",
+  temperature: "0.5",
+  max_tokens: "",
+  extra_params: "",
+  is_default: false,
+};
+
+export function LLMConfigsCard() {
+  const [configs, setConfigs] = useState<LLMConfig[] | null>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [form, setForm] = useState<FormState>(EMPTY_FORM);
+  const [saving, setSaving] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    const res = await fetch("/api/llm-configs", { cache: "no-store" });
+    const json = (await res.json()) as ApiJson<LLMConfig[]>;
+    if (json.success && json.data) setConfigs(json.data);
+    else toast.error(json.error ?? "加载模型配置失败");
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  function openCreate() {
+    setForm(EMPTY_FORM);
+    setDialogOpen(true);
+  }
+
+  function openEdit(cfg: LLMConfig) {
+    setForm({
+      id: cfg.id,
+      name: cfg.name,
+      provider: cfg.provider,
+      base_url: cfg.base_url ?? "",
+      api_key: "",
+      model: cfg.model ?? "",
+      temperature: cfg.temperature !== null ? String(cfg.temperature) : "",
+      max_tokens: cfg.max_tokens !== null ? String(cfg.max_tokens) : "",
+      extra_params: "",
+      is_default: cfg.is_default,
+    });
+    setDialogOpen(true);
+  }
+
+  function applyPreset(label: string) {
+    const preset = PRESETS.find((p) => p.label === label);
+    if (!preset) return;
+    setForm((f) => ({ ...f, provider: preset.provider, base_url: preset.baseUrl, model: preset.model }));
+  }
+
+  async function save() {
+    if (!form.name.trim()) return toast.error("请填写配置名称");
+    if (!form.base_url.trim()) return toast.error("请填写接口地址");
+    if (!form.model.trim()) return toast.error("请填写模型名称");
+    let extraParams: Record<string, unknown> | undefined;
+    if (form.extra_params.trim()) {
+      try {
+        extraParams = JSON.parse(form.extra_params) as Record<string, unknown>;
+      } catch {
+        return toast.error("额外参数不是合法 JSON");
+      }
+    }
+    setSaving(true);
+    const payload: Record<string, unknown> = {
+      name: form.name.trim(),
+      provider: form.provider,
+      base_url: form.base_url.trim(),
+      model: form.model.trim(),
+      temperature: form.temperature.trim() ? Number(form.temperature) : null,
+      max_tokens: form.max_tokens.trim() ? Number(form.max_tokens) : null,
+      extra_params: extraParams,
+      is_default: form.is_default,
+    };
+    if (form.api_key.trim()) payload.api_key = form.api_key.trim();
+    const res = form.id
+      ? await fetch(`/api/llm-configs/${form.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        })
+      : await fetch("/api/llm-configs", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+    const json = (await res.json()) as ApiJson<unknown>;
+    setSaving(false);
+    if (!json.success) return toast.error(json.error ?? "保存失败");
+    toast.success(form.id ? "配置已更新" : "配置已创建");
+    setDialogOpen(false);
+    load();
+  }
+
+  async function remove(id: string) {
+    const res = await fetch(`/api/llm-configs/${id}`, { method: "DELETE" });
+    const json = (await res.json()) as ApiJson<unknown>;
+    if (!json.success) return toast.error(json.error ?? "删除失败");
+    toast.success("配置已删除");
+    load();
+  }
+
+  async function setDefault(id: string) {
+    const res = await fetch(`/api/llm-configs/${id}?action=default`, { method: "POST" });
+    const json = (await res.json()) as ApiJson<unknown>;
+    if (!json.success) return toast.error(json.error ?? "设置失败");
+    toast.success("已切换默认模型");
+    load();
+  }
+
+  async function toggleEnabled(cfg: LLMConfig) {
+    const res = await fetch(`/api/llm-configs/${cfg.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: !cfg.enabled }),
+    });
+    const json = (await res.json()) as ApiJson<unknown>;
+    if (!json.success) return toast.error(json.error ?? "操作失败");
+    load();
+  }
+
+  async function test(cfg: LLMConfig) {
+    setTestingId(cfg.id);
+    try {
+      const res = await fetch(`/api/llm-configs/${cfg.id}?action=test`, { method: "POST" });
+      const json = (await res.json()) as ApiJson<{ ok: boolean; latencyMs: number; reply?: string; error?: string }>;
+      if (json.success && json.data?.ok) {
+        toast.success(`连接成功 · ${json.data.latencyMs}ms`, {
+          description: json.data.reply ? `模型回复：${json.data.reply}` : undefined,
+        });
+      } else {
+        toast.error("连接失败", { description: json.data?.error ?? json.error ?? "未知错误" });
+      }
+    } finally {
+      setTestingId(null);
+    }
+  }
+
+  return (
+    <Card className="border-border bg-card">
+      <CardHeader className="flex flex-row items-start justify-between space-y-0">
+        <div>
+          <CardTitle className="text-[14px]">AI 模型配置</CardTitle>
+          <CardDescription className="text-[12px]">
+            配置自定义大模型接口（OpenAI 兼容 / Anthropic），启用后 AI 助手、规则生成、审计统一走默认配置；未配置时使用平台内置模型
+          </CardDescription>
+        </div>
+        <Button size="sm" variant="outline" className="border-border" onClick={openCreate}>
+          <Plus className="mr-1 h-3.5 w-3.5" />
+          新增配置
+        </Button>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {configs === null && <p className="text-[12px] text-muted-foreground">加载中…</p>}
+        {configs !== null && configs.length === 0 && (
+          <p className="border border-dashed border-border px-3 py-4 text-center text-[12px] text-muted-foreground">
+            暂无自定义配置，AI 功能当前使用平台内置模型
+          </p>
+        )}
+        {(configs ?? []).map((cfg) => (
+          <div
+            key={cfg.id}
+            className="flex items-center gap-3 border border-border/70 bg-raised/40 px-3 py-2.5"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className="truncate text-[13px] font-medium text-foreground">{cfg.name}</span>
+                <Badge variant="outline" className="border-phosphor/40 font-mono text-[10px] text-phosphor">
+                  {cfg.provider === "anthropic" ? "ANTHROPIC" : "OPENAI"}
+                </Badge>
+                {cfg.is_default && (
+                  <Badge className="bg-phosphor/15 font-mono text-[10px] text-phosphor hover:bg-phosphor/15">
+                    默认
+                  </Badge>
+                )}
+              </div>
+              <p className="mt-0.5 truncate font-mono text-[11.5px] text-muted-foreground">
+                {cfg.model} · {cfg.base_url}
+                {cfg.has_api_key ? ` · 密钥 ${cfg.api_key_masked}` : " · 未设密钥"}
+              </p>
+            </div>
+            <Switch checked={cfg.enabled} onCheckedChange={() => toggleEnabled(cfg)} aria-label="启用" />
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-[12px] text-muted-foreground hover:text-foreground"
+              disabled={testingId !== null}
+              onClick={() => test(cfg)}
+            >
+              {testingId === cfg.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cable className="h-3.5 w-3.5" />}
+              <span className="ml-1">测试</span>
+            </Button>
+            {!cfg.is_default && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-[12px] text-muted-foreground hover:text-phosphor"
+                onClick={() => setDefault(cfg.id)}
+              >
+                <Star className="h-3.5 w-3.5" />
+                <span className="ml-1">设为默认</span>
+              </Button>
+            )}
+            <Button size="icon" variant="ghost" className="h-7 w-7 text-muted-foreground hover:text-foreground" onClick={() => openEdit(cfg)}>
+              <Pencil className="h-3.5 w-3.5" />
+            </Button>
+            <Button size="icon" variant="ghost" className="h-7 w-7 text-muted-foreground hover:text-destructive" onClick={() => remove(cfg.id)}>
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        ))}
+      </CardContent>
+
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent className="border-border bg-card sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="text-[15px]">{form.id ? "编辑模型配置" : "新增模型配置"}</DialogTitle>
+            <DialogDescription className="text-[12px]">
+              支持 OpenAI 兼容（/chat/completions）与 Anthropic（/v1/messages）接口协议
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3.5">
+            <div className="space-y-1.5">
+              <Label className="text-[12.5px]">服务商预设</Label>
+              <Select onValueChange={applyPreset}>
+                <SelectTrigger className="h-8 border-input bg-raised text-[12.5px]">
+                  <SelectValue placeholder="选择常见服务商自动填充（可再修改）" />
+                </SelectTrigger>
+                <SelectContent className="border-border bg-popover">
+                  {PRESETS.map((p) => (
+                    <SelectItem key={p.label} value={p.label} className="text-[12.5px]">
+                      {p.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label className="text-[12.5px]">配置名称</Label>
+                <Input
+                  value={form.name}
+                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  placeholder="如：DeepSeek 生产"
+                  className="h-8 border-input bg-raised text-[12.5px]"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-[12.5px]">接口类型</Label>
+                <Select
+                  value={form.provider}
+                  onValueChange={(v) => setForm({ ...form, provider: v as FormState["provider"] })}
+                >
+                  <SelectTrigger className="h-8 border-input bg-raised text-[12.5px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="border-border bg-popover">
+                    <SelectItem value="openai-compatible" className="text-[12.5px]">OpenAI 兼容</SelectItem>
+                    <SelectItem value="anthropic" className="text-[12.5px]">Anthropic</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[12.5px]">接口地址 (Base URL)</Label>
+              <Input
+                value={form.base_url}
+                onChange={(e) => setForm({ ...form, base_url: e.target.value })}
+                placeholder="https://api.deepseek.com/v1"
+                className="h-8 border-input bg-raised font-mono text-[12.5px]"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[12.5px]">API Key{form.id ? "（留空保持不变）" : ""}</Label>
+              <Input
+                type="password"
+                value={form.api_key}
+                onChange={(e) => setForm({ ...form, api_key: e.target.value })}
+                placeholder="sk-..."
+                className="h-8 border-input bg-raised font-mono text-[12.5px]"
+              />
+            </div>
+            <div className="grid grid-cols-3 gap-3">
+              <div className="space-y-1.5">
+                <Label className="text-[12.5px]">模型</Label>
+                <Input
+                  value={form.model}
+                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                  placeholder="deepseek-chat"
+                  className="h-8 border-input bg-raised font-mono text-[12.5px]"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-[12.5px]">Temperature</Label>
+                <Input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="2"
+                  value={form.temperature}
+                  onChange={(e) => setForm({ ...form, temperature: e.target.value })}
+                  className="h-8 border-input bg-raised font-mono text-[12.5px]"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-[12.5px]">Max Tokens</Label>
+                <Input
+                  type="number"
+                  min="1"
+                  value={form.max_tokens}
+                  onChange={(e) => setForm({ ...form, max_tokens: e.target.value })}
+                  placeholder="默认"
+                  className="h-8 border-input bg-raised font-mono text-[12.5px]"
+                />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[12.5px]">额外参数 (JSON，可选)</Label>
+              <Textarea
+                value={form.extra_params}
+                onChange={(e) => setForm({ ...form, extra_params: e.target.value })}
+                placeholder='{"top_p": 0.9, "presence_penalty": 0}'
+                className="min-h-[60px] border-input bg-raised font-mono text-[12px]"
+              />
+            </div>
+            <div className="flex items-center justify-between">
+              <Label className="text-[12.5px]">设为默认模型</Label>
+              <Switch checked={form.is_default} onCheckedChange={(v) => setForm({ ...form, is_default: v })} />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="ghost" size="sm" onClick={() => setDialogOpen(false)}>
+              取消
+            </Button>
+            <Button
+              size="sm"
+              className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
+              disabled={saving}
+              onClick={save}
+            >
+              {saving ? "保存中…" : "保存配置"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </Card>
+  );
+}

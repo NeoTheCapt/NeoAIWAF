@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useState, useCallback, Suspense } from "react";
-import { useSearchParams } from "next/navigation";
-import { Download, Search, ChevronLeft, ChevronRight } from "lucide-react";
+import { useSearchParams, useRouter } from "next/navigation";
+import { Download, Search, ChevronLeft, ChevronRight, Bot, ShieldAlert, ShieldX, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/waf/page-header";
 import { SeverityBadge, ActionBadge, categoryLabel } from "@/components/waf/badges";
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -42,6 +43,8 @@ interface LogItem {
   matched_data: string | null;
   status_code: number | null;
   latency_ms: number | null;
+  verdict: string | null;
+  verdict_note: string | null;
   created_at: string;
 }
 
@@ -59,13 +62,21 @@ interface ApiJson<T> {
 
 const CATEGORIES = ["sqli", "xss", "lfi", "rce", "rfi", "scanner", "protocol", "encoding", "custom"];
 
+const VERDICT_META: Record<string, { label: string; cls: string }> = {
+  false_positive: { label: "误报", cls: "border-warning/40 bg-warning/10 text-warning" },
+  missed: { label: "漏报", cls: "border-info/40 bg-info/10 text-info" },
+  confirmed: { label: "确认攻击", cls: "border-danger/40 bg-danger/10 text-danger" },
+};
+
 function LogsPageInner() {
   const searchParams = useSearchParams();
+  const router = useRouter();
   const [items, setItems] = useState<LogItem[] | null>(null);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [apps, setApps] = useState<AppOption[]>([]);
   const [detail, setDetail] = useState<LogItem | null>(null);
+  const [marking, setMarking] = useState(false);
   const [filters, setFilters] = useState({
     action: searchParams.get("action") ?? "",
     category: "",
@@ -73,6 +84,7 @@ function LogsPageInner() {
     app_id: "",
     ip: "",
     q: "",
+    verdict: "",
   });
   const pageSize = 20;
 
@@ -116,6 +128,44 @@ function LogsPageInner() {
     downloadFile(url, `waf-logs-${new Date().toISOString().slice(0, 10)}.csv`).catch(() =>
       toast.error("导出失败")
     );
+  }
+
+  async function markVerdict(verdict: "false_positive" | "missed" | "confirmed") {
+    if (!detail || marking) return;
+    setMarking(true);
+    try {
+      const next = detail.verdict === verdict ? null : verdict;
+      const res = await fetch(`/api/logs/${detail.id}/verdict`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ verdict: next }),
+      });
+      const json = (await res.json()) as ApiJson<{ verdict: string | null }>;
+      if (!res.ok || !json.success) throw new Error(json.error ?? `HTTP ${res.status}`);
+      const updated = { ...detail, verdict: json.data?.verdict ?? null };
+      setDetail(updated);
+      setItems((prev) => prev?.map((l) => (l.id === detail.id ? updated : l)) ?? prev);
+      toast.success(next ? `已标记为${VERDICT_META[next].label}` : "已清除标记");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "标记失败");
+    } finally {
+      setMarking(false);
+    }
+  }
+
+  /** 交给 AI 处理：按研判结果生成处置 prompt 跳转 AI 助手 */
+  function handoffToAI() {
+    if (!detail) return;
+    const base = `日志记录 ID=${detail.id}：${detail.method} ${detail.uri}（来源 ${detail.client_ip ?? "未知"}，动作 ${detail.action}${detail.matched_rule_id ? `，命中规则 #${detail.matched_rule_id} ${detail.matched_rule_name ?? ""}` : ""}）。`;
+    let prompt: string;
+    if (detail.verdict === "false_positive") {
+      prompt = `这条拦截已被标记为【误报】。${base}请用工具查询该日志与命中规则的完整内容，分析误报原因，然后给出压制误报的规则修改方案（例如收窄匹配范围或增加例外条件），征求我确认后执行修改。`;
+    } else if (detail.verdict === "missed") {
+      prompt = `这条请求已被标记为【漏报】（攻击被放行）。${base}请用工具查询该日志详情，分析攻击特征，然后编写一条能覆盖该攻击样本的新 SecRule（遵循平台 SecRule 子集或 CRS 异常评分风格），征求我确认后加入规则集。`;
+    } else {
+      prompt = `请用工具分析这条日志记录：${base}判断它是真实攻击还是误报，并给出处置建议。`;
+    }
+    router.push(`/chat?prompt=${encodeURIComponent(prompt)}`);
   }
 
   return (
@@ -232,6 +282,24 @@ function LogsPageInner() {
             placeholder="来源 IP"
             className="h-8 w-36 border-input bg-raised font-mono text-[12.5px]"
           />
+          <Select
+            value={filters.verdict || "__all__"}
+            onValueChange={(v) => {
+              setPage(1);
+              setFilters({ ...filters, verdict: v === "__all__" ? "" : v });
+            }}
+          >
+            <SelectTrigger className="h-8 w-32 border-input bg-raised text-[12.5px]">
+              <SelectValue placeholder="全部研判" />
+            </SelectTrigger>
+            <SelectContent className="border-border bg-popover">
+              <SelectItem value="__all__">全部研判</SelectItem>
+              <SelectItem value="unmarked">未研判</SelectItem>
+              <SelectItem value="false_positive">误报</SelectItem>
+              <SelectItem value="missed">漏报</SelectItem>
+              <SelectItem value="confirmed">确认攻击</SelectItem>
+            </SelectContent>
+          </Select>
         </CardContent>
       </Card>
 
@@ -257,6 +325,7 @@ function LogsPageInner() {
                     <th className="py-2.5 font-medium">来源 IP</th>
                     <th className="py-2.5 font-medium">请求</th>
                     <th className="py-2.5 font-medium">命中规则</th>
+                    <th className="py-2.5 font-medium">研判</th>
                     <th className="py-2.5 font-medium">状态码</th>
                     <th className="py-2.5 pr-5 font-medium">耗时</th>
                   </tr>
@@ -296,6 +365,18 @@ function LogsPageInner() {
                           </>
                         ) : (
                           <span className="text-muted-foreground">-</span>
+                        )}
+                      </td>
+                      <td className="py-2.5">
+                        {log.verdict && VERDICT_META[log.verdict] ? (
+                          <Badge
+                            variant="outline"
+                            className={`rounded border px-1.5 py-0 font-mono text-[10px] uppercase ${VERDICT_META[log.verdict].cls}`}
+                          >
+                            {VERDICT_META[log.verdict].label}
+                          </Badge>
+                        ) : (
+                          <span className="text-[12px] text-muted-foreground">-</span>
                         )}
                       </td>
                       <td className="py-2.5 font-mono text-[12px] text-muted-foreground">
@@ -380,6 +461,67 @@ function LogsPageInner() {
                   )}
                 </div>
               )}
+
+              {/* 研判处置 */}
+              <section className="rounded-md border border-border bg-raised p-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <h4 className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
+                    研判处置
+                  </h4>
+                  {detail.verdict && VERDICT_META[detail.verdict] ? (
+                    <Badge
+                      variant="outline"
+                      className={`rounded border px-1.5 py-0 font-mono text-[10px] uppercase ${VERDICT_META[detail.verdict].cls}`}
+                    >
+                      {VERDICT_META[detail.verdict].label}
+                    </Badge>
+                  ) : (
+                    <span className="text-[12px] text-muted-foreground">未研判</span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={marking}
+                    onClick={() => void markVerdict("false_positive")}
+                    className="h-7 border-warning/40 bg-transparent text-[12px] text-warning hover:bg-warning/10"
+                  >
+                    <ShieldX className="mr-1 h-3.5 w-3.5" />
+                    {detail.verdict === "false_positive" ? "取消误报" : "标记误报"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={marking}
+                    onClick={() => void markVerdict("missed")}
+                    className="h-7 border-info/40 bg-transparent text-[12px] text-info hover:bg-info/10"
+                  >
+                    <ShieldAlert className="mr-1 h-3.5 w-3.5" />
+                    {detail.verdict === "missed" ? "取消漏报" : "标记漏报"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={marking}
+                    onClick={() => void markVerdict("confirmed")}
+                    className="h-7 border-danger/40 bg-transparent text-[12px] text-danger hover:bg-danger/10"
+                  >
+                    <ShieldCheck className="mr-1 h-3.5 w-3.5" />
+                    {detail.verdict === "confirmed" ? "取消确认" : "确认攻击"}
+                  </Button>
+                </div>
+                {(detail.verdict === "false_positive" || detail.verdict === "missed") && (
+                  <Button
+                    size="sm"
+                    onClick={handoffToAI}
+                    className="mt-3 h-7 bg-accent text-[12px] text-accent-foreground hover:bg-accent/90"
+                  >
+                    <Bot className="mr-1 h-3.5 w-3.5" />
+                    交给 AI {detail.verdict === "false_positive" ? "压制误报" : "覆盖漏报"}
+                  </Button>
+                )}
+              </section>
             </div>
           )}
         </SheetContent>

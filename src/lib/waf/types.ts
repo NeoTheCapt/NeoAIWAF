@@ -1,10 +1,17 @@
-// WAF 引擎核心类型定义（ModSecurity SecRule 子集）
+// WAF 引擎核心类型定义（ModSecurity 兼容：SecRule + CRS 异常评分模型）
 
 export type Severity = "critical" | "high" | "medium" | "low";
 export type RuleAction = "block" | "log";
 export type LogAction = "blocked" | "passed" | "detected";
 
-/** 解析后的单条 SecRule */
+/** setvar 动作（CRS 异常评分核心）：setvar:'tx.key=+value' */
+export interface SetvarAction {
+  key: string; // 如 tx.anomaly_score（统一小写存储）
+  op: "set" | "inc" | "dec";
+  value: string; // 原始值，可含 %{tx.xxx} 宏引用
+}
+
+/** 解析后的单条 SecRule / SecAction */
 export interface ParsedRule {
   raw: string;
   ruleId: number;
@@ -13,24 +20,39 @@ export interface ParsedRule {
   operatorArg: string;
   negated: boolean;
   msg: string;
+  logdata: string; // logdata 动作原文（展示用）
   severity: Severity;
   action: RuleAction;
+  /** deny 为显式阻断（不受 SecDefaultAction 影响）；block 继承默认阻断动作 */
+  explicitBlock: boolean;
   status: number;
   tags: string[];
   transformations: string[];
   chain: boolean;
   log: boolean;
   phase: number;
+  setvars: SetvarAction[];
+  capture: boolean;
+  /** SecAction 单元：无条件执行（恒匹配），常用于 TX 初始化 */
+  isSecAction: boolean;
+  /** skipAfter 动作：命中后跳转到指定 SecMarker 之后 */
+  skipAfter: string | null;
+  /** SecMarker 锚点名（该行本身不产生检测） */
+  marker: string | null;
 }
 
 export interface RuleVariable {
-  collection: string; // ARGS / REQUEST_HEADERS / REQUEST_BODY ...
+  collection: string; // ARGS / REQUEST_HEADERS / REQUEST_BODY / TX ...
   key?: string; // 子键，如 REQUEST_HEADERS:User-Agent
+  /** & 前缀：取集合元素计数而非值 */
+  count?: boolean;
 }
 
 export interface ParseResult {
   rules: ParsedRule[][];
   errors: string[];
+  /** SecDefaultAction 定义的默认阻断动作（未定义时为 deny） */
+  defaultAction?: "pass" | "deny";
 }
 
 /** 请求上下文（从 HTTP 请求中提取的待检数据） */
@@ -44,6 +66,8 @@ export interface WafRequestContext {
   cookies: Record<string, string>;
   bodyText: string;
   remoteAddr: string;
+  /** TX 事务集合（ModSecurity 请求级变量，键为小写 tx. 前缀，如 tx.anomaly_score） */
+  tx: Record<string, string>;
 }
 
 export interface RuleMatch {
@@ -62,6 +86,8 @@ export interface EvaluationResult {
   blocked: boolean;
   status: number;
   matches: RuleMatch[];
+  /** 请求结束时 TX 集合快照（含异常评分） */
+  tx: Record<string, string>;
 }
 
 export interface ProtectedApp {

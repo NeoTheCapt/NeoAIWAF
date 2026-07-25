@@ -17,6 +17,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { LLMConfigsCard } from "@/components/waf/llm-configs-card";
 
 interface SettingsState {
   engine_mode: string;
@@ -109,6 +110,8 @@ export default function SettingsPage() {
       </PageHeader>
 
       <div className="grid max-w-3xl grid-cols-1 gap-4">
+        <LLMConfigsCard />
+
         <Card className="border-border bg-card">
           <CardHeader>
             <CardTitle className="text-[14px]">检测引擎</CardTitle>

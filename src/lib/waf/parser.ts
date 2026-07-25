@@ -1,7 +1,8 @@
-// ModSecurity SecRule 语法解析器（子集）
-// 支持: SecRule VARIABLES "OPERATOR" "ACTIONS"，多行 \ 续行，# 注释，chain 链式规则
+// ModSecurity SecRule 语法解析器（兼容层）
+// 支持: SecRule/SecAction/SecMarker/SecDefaultAction，多行 \ 续行，# 注释，chain 链式规则，
+//       setvar 异常评分、skipAfter 跳转、capture 捕获、& 计数变量
 
-import type { ParsedRule, ParseResult, RuleVariable, Severity, RuleAction } from "./types";
+import type { ParsedRule, ParseResult, RuleVariable, Severity, RuleAction, SetvarAction } from "./types";
 
 const SEVERITY_MAP: Record<string, Severity> = {
   critical: "critical",
@@ -75,70 +76,111 @@ function parseVariables(input: string): RuleVariable[] {
     .split("|")
     .map((v) => v.trim())
     .filter(Boolean)
-    .filter((v) => !v.startsWith("!") && !v.startsWith("&")) // 排除与计数暂不支持
+    .filter((v) => !v.startsWith("!")) // 排除形式（!VAR:key）暂不支持，直接丢弃
     .map((v) => {
-      const idx = v.indexOf(":");
+      let count = false;
+      let body = v;
+      if (body.startsWith("&")) {
+        count = true;
+        body = body.slice(1);
+      }
+      const idx = body.indexOf(":");
       if (idx === -1) {
-        return { collection: v.toUpperCase() };
+        return { collection: body.toUpperCase(), count };
       }
       return {
-        collection: v.slice(0, idx).toUpperCase(),
-        key: v.slice(idx + 1),
+        collection: body.slice(0, idx).toUpperCase(),
+        key: body.slice(idx + 1),
+        count,
       };
     });
 }
 
-/** 解析单条 SecRule 指令行 */
+/** 解析 setvar 动作体：tx.key=value / tx.key=+value / tx.key=-value（值可含宏引用） */
+function parseSetvar(value: string): SetvarAction | null {
+  const eqIdx = value.indexOf("=");
+  if (eqIdx === -1) return null;
+  const key = value.slice(0, eqIdx).trim().toLowerCase();
+  if (!key.startsWith("tx.")) return null; // 仅支持 TX 集合
+  let rest = value.slice(eqIdx + 1).trim();
+  let op: SetvarAction["op"] = "set";
+  if (rest.startsWith("+")) {
+    op = "inc";
+    rest = rest.slice(1).trim();
+  } else if (rest.startsWith("-")) {
+    op = "dec";
+    rest = rest.slice(1).trim();
+  }
+  return { key, op, value: rest };
+}
+
+/** 解析单条 SecRule / SecAction 指令行 */
 export function parseSecRuleLine(line: string): ParsedRule {
-  const match = line.match(
-    /^SecRule\s+(\S+)\s+"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"\s*$/i
-  );
+  const isSecAction = /^SecAction\b/i.test(line);
+  const match = isSecAction
+    ? line.match(/^SecAction\s+"((?:[^"\\]|\\.)*)"\s*$/i)
+    // 链式续段允许省略动作段（继承头段动作），如 SecRule TX:EARLY_BLOCKING "@eq 1"
+    : line.match(/^SecRule\s+(\S+)\s+"((?:[^"\\]|\\.)*)"(?:\s+"((?:[^"\\]|\\.)*)")?\s*$/i);
   if (!match) {
     throw new Error(`无法解析的 SecRule 语法: ${line.slice(0, 80)}`);
   }
-  const [, variablesRaw, operatorRawEscaped, actionsRawEscaped] = match;
   // ModSecurity 双引号字符串内仅 \" 与 \\ 是转义序列，其余反斜杠按字面保留（如 \s）
   const unescape = (s: string) => s.replace(/\\(["\\])/g, "$1");
-  const operatorRaw = unescape(operatorRawEscaped);
-  const actionsRaw = unescape(actionsRawEscaped);
 
-  const variables = parseVariables(variablesRaw);
-  if (variables.length === 0) {
-    throw new Error("SecRule 缺少有效的检测目标变量");
-  }
-
-  // 操作符解析：支持 ! 取反、@op arg、裸模式（默认 @rx）
+  let variables: RuleVariable[] = [];
   let negated = false;
-  let op = operatorRaw.trim();
-  if (op.startsWith("!")) {
-    negated = true;
-    op = op.slice(1).trim();
-  }
   let operator = "@rx";
-  let operatorArg = op;
-  if (op.startsWith("@")) {
-    const spaceIdx = op.search(/\s/);
-    if (spaceIdx === -1) {
-      operator = op;
-      operatorArg = "";
-    } else {
-      operator = op.slice(0, spaceIdx);
-      operatorArg = op.slice(spaceIdx + 1).trim();
+  let operatorArg = "";
+  let actionsRaw: string;
+
+  if (isSecAction) {
+    actionsRaw = unescape(match[1]);
+  } else {
+    const [, variablesRaw, operatorRawEscaped, actionsRawEscaped] = match;
+    const operatorRaw = unescape(operatorRawEscaped);
+    actionsRaw = unescape(actionsRawEscaped ?? "");
+
+    variables = parseVariables(variablesRaw);
+    if (variables.length === 0) {
+      throw new Error("SecRule 缺少有效的检测目标变量");
     }
+
+    // 操作符解析：支持 ! 取反、@op arg、裸模式（默认 @rx）
+    let op = operatorRaw.trim();
+    if (op.startsWith("!")) {
+      negated = true;
+      op = op.slice(1).trim();
+    }
+    operatorArg = op;
+    if (op.startsWith("@")) {
+      const spaceIdx = op.search(/\s/);
+      if (spaceIdx === -1) {
+        operator = op;
+        operatorArg = "";
+      } else {
+        operator = op.slice(0, spaceIdx);
+        operatorArg = op.slice(spaceIdx + 1).trim();
+      }
+    }
+    operator = operator.toLowerCase();
   }
-  operator = operator.toLowerCase();
 
   // actions 解析
   let ruleId = 0;
   let msg = "";
+  let logdata = "";
   let severity: Severity = "medium";
   let action: RuleAction = "log";
+  let explicitBlock = false;
   let status = 403;
   const tags: string[] = [];
   const transformations: string[] = [];
+  const setvars: SetvarAction[] = [];
   let chain = false;
   let log = true;
   let phase = 2;
+  let capture = false;
+  let skipAfter: string | null = null;
 
   for (const part of splitActions(actionsRaw)) {
     const colonIdx = part.indexOf(":");
@@ -152,12 +194,19 @@ export function parseSecRuleLine(line: string): ParsedRule {
       case "msg":
         msg = value;
         break;
+      case "logdata":
+        logdata = value;
+        break;
       case "severity":
         severity = SEVERITY_MAP[value.toLowerCase()] ?? "medium";
         break;
       case "deny":
+        action = "block";
+        explicitBlock = true; // 显式阻断：不受 SecDefaultAction 影响
+        break;
       case "block":
         action = "block";
+        explicitBlock = false; // 继承 SecDefaultAction（CRS 异常评分模式下为 pass）
         break;
       case "pass":
       case "allow":
@@ -184,13 +233,26 @@ export function parseSecRuleLine(line: string): ParsedRule {
       case "phase":
         phase = parseInt(value, 10) || 2;
         break;
+      case "setvar": {
+        const sv = parseSetvar(value);
+        if (sv) setvars.push(sv);
+        break;
+      }
+      case "capture":
+        capture = true;
+        break;
+      case "skipafter":
+        skipAfter = value;
+        break;
       default:
-        break; // capture/setvar/ctl 等忽略
+        break; // ctl/ver/multiMatch/auditlog 等忽略
     }
   }
 
+  // ModSecurity 允许链式续段省略 id/动作段（继承链头）；独立规则缺 id 时为 0，
+  // 由链式聚合归组——链头必有 id，续段 ruleId=0 不影响执行与日志（日志取链头 id）
   if (!ruleId) {
-    throw new Error("SecRule 缺少 id 动作");
+    ruleId = 0;
   }
 
   return {
@@ -201,26 +263,69 @@ export function parseSecRuleLine(line: string): ParsedRule {
     operatorArg,
     negated,
     msg: msg || `Rule ${ruleId}`,
+    logdata,
     severity,
     action,
+    explicitBlock,
     status,
     tags,
     transformations,
     chain,
     log,
     phase,
+    setvars,
+    capture,
+    isSecAction,
+    skipAfter,
+    marker: null,
   };
 }
 
-/** 解析完整规则文本（可包含多条 SecRule、chain 分组） */
+/** 解析完整规则文本（可包含多条 SecRule/SecAction/SecMarker/SecDefaultAction、chain 分组） */
 export function parseRuleText(text: string): ParseResult {
   const lines = preprocessRuleText(text);
   const rules: ParsedRule[][] = [];
   const errors: string[] = [];
   let currentChain: ParsedRule[] | null = null;
+  let defaultAction: "pass" | "deny" | undefined;
 
   for (const line of lines) {
-    if (/^SecRule\s/i.test(line)) {
+    // SecDefaultAction "phase:x,log,pass|deny" —— 定义 block 的继承语义
+    const defaultMatch = line.match(/^SecDefaultAction\s+"((?:[^"\\]|\\.)*)"\s*$/i);
+    if (defaultMatch) {
+      defaultAction = /(?:^|,)\s*deny\b/i.test(defaultMatch[1]) ? "deny" : "pass";
+      continue;
+    }
+    // SecMarker "NAME" —— skipAfter 跳转锚点
+    const markerMatch = line.match(/^SecMarker\s+"?([^"\s]+)"?\s*$/i);
+    if (markerMatch) {
+      rules.push([{
+        raw: line,
+        ruleId: 0,
+        variables: [],
+        operator: "@rx",
+        operatorArg: "",
+        negated: false,
+        msg: `SecMarker ${markerMatch[1]}`,
+        logdata: "",
+        severity: "low" as Severity,
+        action: "log" as RuleAction,
+        explicitBlock: false,
+        status: 403,
+        tags: [],
+        transformations: [],
+        chain: false,
+        log: false,
+        phase: 2,
+        setvars: [],
+        capture: false,
+        isSecAction: false,
+        skipAfter: null,
+        marker: markerMatch[1],
+      }]);
+      continue;
+    }
+    if (/^SecRule\s/i.test(line) || /^SecAction\s/i.test(line)) {
       try {
         const parsed = parseSecRuleLine(line);
         if (parsed.chain) {
@@ -242,9 +347,9 @@ export function parseRuleText(text: string): ParseResult {
         errors.push(err instanceof Error ? err.message : String(err));
       }
     }
-    // SecRuleEngine / SecAction 等配置指令在单规则场景忽略
+    // SecRuleEngine / SecComponentSignature 等配置指令忽略
   }
-  return { rules, errors };
+  return { rules, errors, defaultAction };
 }
 
 const CATEGORY_TAGS: Record<string, string> = {

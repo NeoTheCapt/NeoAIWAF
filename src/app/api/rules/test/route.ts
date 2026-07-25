@@ -25,7 +25,7 @@ export async function POST(request: NextRequest) {
     };
     if (!body.sec_rule?.trim()) return fail("SecRule 内容不能为空");
 
-    const { rules, errors } = parseRuleText(body.sec_rule);
+    const { rules, errors, defaultAction } = parseRuleText(body.sec_rule);
     if (errors.length > 0) return fail(`规则解析失败: ${errors.join("; ")}`);
     if (rules.length === 0) return fail("未解析到任何有效规则");
 
@@ -54,14 +54,16 @@ export async function POST(request: NextRequest) {
       cookies: input.cookies ?? {},
       bodyText: input.body ?? "",
       remoteAddr: input.remote_addr ?? "127.0.0.1",
+      tx: {},
     };
 
-    const result = evaluateRequest(ctx, rules);
+    const result = evaluateRequest(ctx, rules, defaultAction ?? "deny");
     return ok({
       parsed_chains: rules.length,
       blocked: result.blocked,
       status: result.status,
       matches: result.matches,
+      tx: result.tx,
     });
   } catch (err) {
     return fail(err instanceof Error ? err.message : "调试失败", 500);

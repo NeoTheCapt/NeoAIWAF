@@ -11,6 +11,28 @@ export const dynamic = "force-dynamic";
 
 type Ctx = { params: Promise<{ id: string }> };
 
+// 规则集详情（含规则统计）
+export async function GET(_request: NextRequest, ctx: Ctx) {
+  try {
+    const { id } = await ctx.params;
+    const client = getSupabaseClient();
+    const { data, error } = await client.from("rule_sets").select("*").eq("id", id).single();
+    if (error || !data) return fail("规则集不存在", 404);
+    const { count: ruleCount } = await client
+      .from("waf_rules")
+      .select("id", { count: "exact", head: true })
+      .eq("rule_set_id", id);
+    const { count: enabledCount } = await client
+      .from("waf_rules")
+      .select("id", { count: "exact", head: true })
+      .eq("rule_set_id", id)
+      .eq("enabled", true);
+    return ok({ ...data, rule_count: ruleCount ?? 0, enabled_rule_count: enabledCount ?? 0 });
+  } catch (e) {
+    return fail(e instanceof Error ? e.message : "查询失败", 500);
+  }
+}
+
 export async function PATCH(request: NextRequest, ctx: Ctx) {
   try {
     const { id } = await ctx.params;

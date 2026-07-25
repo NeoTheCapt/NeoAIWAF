@@ -134,6 +134,7 @@ function buildWafContext(parts: WafContextParts): WafRequestContext {
     cookies,
     bodyText: parts.bodyText,
     remoteAddr: parts.clientIp,
+    tx: {}, // TX 事务集合（ModSecurity 请求级变量，评估过程中由 setvar 填充）
   };
 }
 
@@ -152,8 +153,8 @@ async function evaluateWithRules(app: ProtectedApp, wafCtx: WafRequestContext): 
     }
     const ruleSetId = await resolveRuleSetId(app.rule_set_id);
     if (!ruleSetId) return { blocked: false, blockStatus: 403, matches: [] };
-    const { ruleChains } = await loadCompiledRules(ruleSetId);
-    const result = evaluateRequest(wafCtx, ruleChains);
+    const { ruleChains, defaultAction } = await loadCompiledRules(ruleSetId);
+    const result = evaluateRequest(wafCtx, ruleChains, defaultAction);
     return { blocked: result.blocked, blockStatus: result.status, matches: result.matches };
   } catch (err) {
     console.error(`[waf-gateway] 规则评估失败: ${err instanceof Error ? err.message : String(err)}`);

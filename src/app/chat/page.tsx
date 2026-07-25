@@ -1,7 +1,19 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Send, Bot, User, RotateCcw } from "lucide-react";
+import { Suspense, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import {
+  Send,
+  Bot,
+  User,
+  RotateCcw,
+  Wrench,
+  ShieldAlert,
+  Check,
+  X,
+  Undo2,
+  Loader2,
+} from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/waf/page-header";
 import { Markdown } from "@/components/waf/markdown";
@@ -9,113 +21,253 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
+interface ToolActivity {
+  name: string;
+  status: "running" | "done" | "error";
+}
+
+interface ConfirmationRequest {
+  id: string;
+  tool: string;
+  summary: string;
+  resolved?: "approved" | "rejected";
+}
+
+interface ChangeRecord {
+  changeId: string;
+  summary: string;
+  rolledBack?: boolean;
+  rolling?: boolean;
+}
+
 interface Message {
   role: "user" | "assistant";
   content: string;
+  activities?: ToolActivity[];
+  confirmation?: ConfirmationRequest;
+  changes?: ChangeRecord[];
 }
 
-const SUGGESTIONS = [
-  "如何编写一条拦截 Log4Shell (JNDI) 攻击的 SecRule？",
-  "我的规则误报率很高，应该如何调优？",
-  "解释一下 ModSecurity 的 anomaly scoring 与 self-contained 模式区别",
-  "当前平台的攻击态势如何？有什么加固建议？",
+interface ChatEvent {
+  type: "delta" | "tool" | "confirmation_required" | "change_applied" | "done" | "error";
+  content?: string;
+  name?: string;
+  status?: "running" | "done" | "error";
+  confirmation_id?: string;
+  tool?: string;
+  summary?: string;
+  args?: Record<string, unknown>;
+  change_id?: string;
+  message?: string;
+}
+
+/** prompt 快捷模板（含 AI 安全审计） */
+const PROMPT_TEMPLATES = [
+  {
+    label: "安全审计报告",
+    prompt:
+      "请生成最近 24 小时的安全审计报告：先用工具获取统计与日志样本，分析攻击总量与趋势、攻击类型分布、TOP 来源 IP 与目标 URI、高危事件样本与对应规则命中情况，评估引擎检测有效性，最后给出按优先级排序的加固建议。用 markdown 结构化输出完整报告。",
+  },
+  {
+    label: "误报分析",
+    prompt:
+      "请分析最近的拦截日志，找出疑似误报的记录（如正常业务参数被规则命中），说明命中规则与原因，并给出压制误报的规则修改建议。",
+  },
+  {
+    label: "攻击态势",
+    prompt: "当前平台的攻击态势如何？请查询统计数据与近期日志，总结主要攻击类型、来源与趋势，并给出防护建议。",
+  },
+  {
+    label: "编写 SecRule",
+    prompt: "帮我编写一条 SecRule：拦截请求参数中包含 ../ 路径穿越序列的攻击，要求对 URL 编码做解码转换后再匹配，命中记 5 分异常分。",
+  },
 ];
 
-export default function ChatPage() {
+function ChatPageInner() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const searchParams = useSearchParams();
+  const autoSentRef = useRef(false);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  /** 支持外部跳转携带 ?prompt=（如日志研判交接、审计页入口）自动发送一次 */
+  useEffect(() => {
+    const preset = searchParams.get("prompt");
+    if (preset && !autoSentRef.current) {
+      autoSentRef.current = true;
+      void send(preset);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
+
+  function patchLastAssistant(patch: (m: Message) => Message) {
+    setMessages((prev) => {
+      const copy = [...prev];
+      const last = copy[copy.length - 1];
+      if (last && last.role === "assistant") copy[copy.length - 1] = patch(last);
+      return copy;
+    });
+  }
+
+  function handleEvent(event: ChatEvent): void {
+    if (event.type === "delta" && event.content) {
+      const delta = event.content;
+      patchLastAssistant((m) => ({ ...m, content: m.content + delta }));
+    } else if (event.type === "tool" && event.name) {
+      const { name, status = "running" } = event;
+      patchLastAssistant((m) => {
+        const activities = [...(m.activities ?? [])];
+        const idx = activities.findIndex((a) => a.name === name && a.status === "running");
+        if (status === "running" || idx === -1) {
+          activities.push({ name, status });
+        } else {
+          activities[idx] = { name, status };
+        }
+        return { ...m, activities };
+      });
+    } else if (event.type === "confirmation_required" && event.confirmation_id && event.tool) {
+      patchLastAssistant((m) => ({
+        ...m,
+        confirmation: {
+          id: event.confirmation_id as string,
+          tool: event.tool as string,
+          summary: event.summary ?? "待确认的写操作",
+        },
+      }));
+    } else if (event.type === "change_applied" && event.change_id) {
+      patchLastAssistant((m) => ({
+        ...m,
+        confirmation: m.confirmation ? { ...m.confirmation, resolved: "approved" } : undefined,
+        changes: [...(m.changes ?? []), { changeId: event.change_id as string, summary: event.summary ?? "" }],
+      }));
+    } else if (event.type === "error") {
+      throw new Error(event.message ?? "生成失败");
+    }
+  }
+
+  async function consumeStream(res: Response): Promise<void> {
+    if (!res.ok || !res.body) {
+      const json = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(json?.error ?? `请求失败 HTTP ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split("\n\n");
+      buffer = events.pop() ?? "";
+      for (const evt of events) {
+        const dataLine = evt.split("\n").find((l) => l.startsWith("data:"));
+        if (!dataLine) continue;
+        try {
+          handleEvent(JSON.parse(dataLine.slice(5).trim()) as ChatEvent);
+        } catch (e) {
+          if (e instanceof SyntaxError) continue;
+          throw e;
+        }
+      }
+    }
+  }
+
   async function send(text?: string) {
     const content = (text ?? input).trim();
     if (!content || streaming) return;
     setInput("");
-    const nextMessages: Message[] = [...messages, { role: "user", content }];
-    setMessages([...nextMessages, { role: "assistant", content: "" }]);
+    const history: Message[] = [...messages, { role: "user", content }];
+    setMessages([...history, { role: "assistant", content: "" }]);
     setStreaming(true);
 
     const controller = new AbortController();
     abortRef.current = controller;
-
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ messages: nextMessages }),
+        body: JSON.stringify({
+          messages: history.map((m) => ({ role: m.role, content: m.content })),
+        }),
         signal: controller.signal,
       });
-      if (!res.ok || !res.body) {
-        const json = (await res.json().catch(() => null)) as {
-          success?: boolean;
-          error?: string;
-        } | null;
-        throw new Error(json?.error ?? `请求失败 HTTP ${res.status}`);
-      }
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split("\n\n");
-        buffer = events.pop() ?? "";
-        for (const evt of events) {
-          const lines = evt.split("\n");
-          const eventLine = lines.find((l) => l.startsWith("event:"));
-          const dataLine = lines.find((l) => l.startsWith("data:"));
-          if (!eventLine || !dataLine) continue;
-          const event = eventLine.slice(6).trim();
-          try {
-            const data = JSON.parse(dataLine.slice(5).trim()) as {
-              text?: string;
-              message?: string;
-            };
-            if (event === "delta" && data.text) {
-              const delta = data.text;
-              setMessages((prev) => {
-                const copy = [...prev];
-                const last = copy[copy.length - 1];
-                if (last && last.role === "assistant") {
-                  copy[copy.length - 1] = { role: "assistant", content: last.content + delta };
-                }
-                return copy;
-              });
-            } else if (event === "error") {
-              throw new Error(data.message ?? "生成失败");
-            }
-          } catch (e) {
-            if (e instanceof SyntaxError) continue;
-            throw e;
-          }
-        }
-      }
+      await consumeStream(res);
     } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        // 用户主动停止
-      } else {
+      if (!(err instanceof DOMException && err.name === "AbortError")) {
         toast.error(err instanceof Error ? err.message : "对话失败");
-        setMessages((prev) => {
-          const copy = [...prev];
-          const last = copy[copy.length - 1];
-          if (last && last.role === "assistant" && !last.content) {
-            copy[copy.length - 1] = {
-              role: "assistant",
-              content: "抱歉，本次回答生成失败，请重试。",
-            };
-          }
-          return copy;
-        });
+        patchLastAssistant((m) =>
+          m.content ? m : { ...m, content: "抱歉，本次回答生成失败，请重试。" }
+        );
       }
     } finally {
       setStreaming(false);
       abortRef.current = null;
+    }
+  }
+
+  async function resolveConfirmation(approved: boolean) {
+    const last = messages[messages.length - 1];
+    const confirmation = last?.confirmation;
+    if (!confirmation || streaming) return;
+    if (!approved) {
+      patchLastAssistant((m) =>
+        m.confirmation ? { ...m, confirmation: { ...m.confirmation, resolved: "rejected" } } : m
+      );
+    }
+    setStreaming(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await fetch("/api/chat/confirm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ confirmation_id: confirmation.id, approved }),
+        signal: controller.signal,
+      });
+      await consumeStream(res);
+      if (!approved) {
+        patchLastAssistant((m) =>
+          m.confirmation ? { ...m, confirmation: { ...m.confirmation, resolved: "rejected" } } : m
+        );
+      }
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === "AbortError")) {
+        toast.error(err instanceof Error ? err.message : "操作失败");
+      }
+    } finally {
+      setStreaming(false);
+      abortRef.current = null;
+    }
+  }
+
+  async function rollbackChange(changeId: string) {
+    patchLastAssistant((m) => ({
+      ...m,
+      changes: (m.changes ?? []).map((c) => (c.changeId === changeId ? { ...c, rolling: true } : c)),
+    }));
+    try {
+      const res = await fetch(`/api/changes/${changeId}/rollback`, { method: "POST" });
+      const json = (await res.json()) as { success?: boolean; error?: string };
+      if (!res.ok || !json.success) throw new Error(json.error ?? `HTTP ${res.status}`);
+      toast.success("已回滚该变更");
+      patchLastAssistant((m) => ({
+        ...m,
+        changes: (m.changes ?? []).map((c) =>
+          c.changeId === changeId ? { ...c, rolledBack: true, rolling: false } : c
+        ),
+      }));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "回滚失败");
+      patchLastAssistant((m) => ({
+        ...m,
+        changes: (m.changes ?? []).map((c) => (c.changeId === changeId ? { ...c, rolling: false } : c)),
+      }));
     }
   }
 
@@ -130,7 +282,7 @@ export default function ChatPage() {
     <div className="flex h-[calc(100vh-40px)] flex-col">
       <PageHeader
         title="AI 安全助手"
-        description="安全咨询、SecRule 编写调试指导、平台使用答疑 · 流式输出"
+        description="查询日志与统计 · 直接修改规则/应用/设置（写操作需确认，支持回滚） · 流式输出"
       >
         <Button
           variant="outline"
@@ -151,19 +303,20 @@ export default function ChatPage() {
               <Bot className="h-6 w-6 text-phosphor" />
             </div>
             <div className="text-center">
-              <div className="text-[14px] font-medium text-foreground">WAF 安全顾问已就绪</div>
+              <div className="text-[14px] font-medium text-foreground">NeoAI 安全运营助手已就绪</div>
               <div className="mt-1 text-[12.5px] text-muted-foreground">
-                可咨询攻击防护、规则编写、日志分析与平台配置问题
+                可查询日志/统计/规则，也可直接让我修改系统配置——写操作会先请你确认
               </div>
             </div>
             <div className="grid max-w-2xl grid-cols-1 gap-2 md:grid-cols-2">
-              {SUGGESTIONS.map((s) => (
+              {PROMPT_TEMPLATES.map((t) => (
                 <button
-                  key={s}
-                  onClick={() => send(s)}
-                  className="rounded-md border border-border bg-raised/50 px-3 py-2.5 text-left text-[12.5px] text-muted-foreground transition-colors hover:border-phosphor/30 hover:text-foreground"
+                  key={t.label}
+                  onClick={() => send(t.prompt)}
+                  className="rounded-md border border-border bg-raised/50 px-3 py-2.5 text-left transition-colors hover:border-phosphor/30"
                 >
-                  {s}
+                  <div className="font-mono text-[10.5px] uppercase tracking-widest text-phosphor">{t.label}</div>
+                  <div className="mt-1 line-clamp-2 text-[12.5px] text-muted-foreground">{t.prompt}</div>
                 </button>
               ))}
             </div>
@@ -175,9 +328,7 @@ export default function ChatPage() {
                 <div
                   className={cn(
                     "mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border",
-                    m.role === "assistant"
-                      ? "border-phosphor/30 bg-phosphor/10"
-                      : "border-border bg-raised"
+                    m.role === "assistant" ? "border-phosphor/30 bg-phosphor/10" : "border-border bg-raised"
                   )}
                 >
                   {m.role === "assistant" ? (
@@ -190,22 +341,114 @@ export default function ChatPage() {
                   <div className="mb-1 font-mono text-[10.5px] uppercase tracking-widest text-muted-foreground">
                     {m.role === "assistant" ? "NeoAI" : "You"}
                   </div>
+
+                  {/* 工具活动 */}
+                  {m.activities && m.activities.length > 0 && (
+                    <div className="mb-2 flex flex-wrap gap-1.5">
+                      {m.activities.map((a, j) => (
+                        <span
+                          key={j}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10.5px]",
+                            a.status === "error"
+                              ? "border-danger/30 bg-danger/10 text-danger"
+                              : "border-phosphor/25 bg-phosphor/10 text-phosphor"
+                          )}
+                        >
+                          <Wrench className="h-3 w-3" />
+                          {a.name}
+                          {a.status === "running" && <Loader2 className="h-3 w-3 animate-spin" />}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* 写操作确认卡片 */}
+                  {m.confirmation && (
+                    <div className="mb-2 rounded-md border border-warning/30 bg-warning/5 p-3">
+                      <div className="flex items-start gap-2">
+                        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[12.5px] font-medium text-foreground">
+                            写操作待确认
+                            <span className="ml-2 font-mono text-[10.5px] text-warning">{m.confirmation.tool}</span>
+                          </div>
+                          <div className="mt-1 whitespace-pre-wrap text-[12px] leading-relaxed text-muted-foreground">
+                            {m.confirmation.summary}
+                          </div>
+                          {m.confirmation.resolved === "approved" && (
+                            <div className="mt-2 font-mono text-[10.5px] uppercase tracking-widest text-phosphor">已批准执行</div>
+                          )}
+                          {m.confirmation.resolved === "rejected" && (
+                            <div className="mt-2 font-mono text-[10.5px] uppercase tracking-widest text-muted-foreground">已拒绝</div>
+                          )}
+                          {!m.confirmation.resolved && (
+                            <div className="mt-2.5 flex gap-2">
+                              <Button
+                                size="sm"
+                                onClick={() => resolveConfirmation(true)}
+                                className="h-7 bg-phosphor text-[12px] text-black hover:bg-phosphor/90"
+                              >
+                                <Check className="mr-1 h-3.5 w-3.5" />
+                                批准执行
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => resolveConfirmation(false)}
+                                className="h-7 border-danger/40 bg-transparent text-[12px] text-danger hover:bg-danger/10"
+                              >
+                                <X className="mr-1 h-3.5 w-3.5" />
+                                拒绝
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 变更记录卡片（可回滚） */}
+                  {m.changes && m.changes.length > 0 && (
+                    <div className="mb-2 space-y-1.5">
+                      {m.changes.map((c) => (
+                        <div
+                          key={c.changeId}
+                          className="flex items-center gap-2 rounded-md border border-phosphor/25 bg-phosphor/5 px-2.5 py-1.5"
+                        >
+                          <Check className="h-3.5 w-3.5 shrink-0 text-phosphor" />
+                          <span className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground">
+                            {c.rolledBack ? "已回滚：" : "已应用："}{c.summary}
+                          </span>
+                          {c.rolledBack ? (
+                            <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">ROLLED BACK</span>
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={c.rolling}
+                              onClick={() => rollbackChange(c.changeId)}
+                              className="h-6 border-border bg-transparent px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                            >
+                              {c.rolling ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Undo2 className="mr-1 h-3 w-3" />}
+                              回滚
+                            </Button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {m.role === "assistant" ? (
-                    <div
-                      className={cn(
-                        streaming && i === messages.length - 1 && "stream-caret"
-                      )}
-                    >
+                    <div className={cn(streaming && i === messages.length - 1 && "stream-caret")}>
                       {m.content ? (
                         <Markdown content={m.content} />
-                      ) : (
+                      ) : m.activities?.some((a) => a.status === "running") || m.confirmation ? null : (
                         <span className="text-[13px] text-muted-foreground">思考中…</span>
                       )}
                     </div>
                   ) : (
-                    <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-foreground">
-                      {m.content}
-                    </div>
+                    <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-foreground">{m.content}</div>
                   )}
                 </div>
               </div>
@@ -227,19 +470,27 @@ export default function ChatPage() {
                 send();
               }
             }}
-            placeholder="输入问题，Enter 发送，Shift+Enter 换行…"
+            placeholder="例如：查询最近1小时的拦截日志 / 把规则 942100 临时停用 / 修改后可以随时回滚"
+            className="min-h-[44px] flex-1 resize-none border-border bg-raised text-[13.5px] focus-visible:ring-phosphor/40"
             rows={2}
-            className="resize-none border-input bg-raised text-[13px]"
           />
           <Button
             onClick={() => send()}
             disabled={streaming || !input.trim()}
-            className="h-9 bg-phosphor px-4 text-[#04211d] hover:bg-phosphor/85"
+            className="h-10 bg-phosphor px-4 text-black hover:bg-phosphor/90"
           >
-            <Send className="h-4 w-4" />
+            {streaming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
           </Button>
         </div>
       </div>
     </div>
+  );
+}
+
+export default function ChatPage() {
+  return (
+    <Suspense fallback={<div className="flex h-full items-center justify-center text-muted-foreground">加载中…</div>}>
+      <ChatPageInner />
+    </Suspense>
   );
 }

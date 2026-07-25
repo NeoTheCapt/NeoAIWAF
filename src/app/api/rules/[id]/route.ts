@@ -12,6 +12,23 @@ export const dynamic = "force-dynamic";
 
 type Ctx = { params: Promise<{ id: string }> };
 
+export async function GET(_request: NextRequest, ctx: Ctx) {
+  try {
+    const { id } = await ctx.params;
+    const client = getSupabaseClient();
+    const { data, error } = await client
+      .from("waf_rules")
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
+    if (error) return fail(`查询失败: ${error.message}`, 500);
+    if (!data) return fail("规则不存在", 404);
+    return ok(data);
+  } catch (err) {
+    return fail(`查询失败: ${err instanceof Error ? err.message : "未知错误"}`, 500);
+  }
+}
+
 export async function PATCH(request: NextRequest, ctx: Ctx) {
   try {
     const { id } = await ctx.params;

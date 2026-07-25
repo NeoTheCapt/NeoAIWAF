@@ -7,6 +7,7 @@ import {
   timestamp,
   boolean,
   integer,
+  real,
   jsonb,
   index,
   uniqueIndex,
@@ -67,6 +68,7 @@ export const wafRules = pgTable(
       .notNull()
       .references(() => ruleSets.id, { onDelete: "cascade" }),
     ruleId: integer("rule_id").notNull(), // ModSecurity 数字规则 ID
+    sortOrder: integer("sort_order").notNull().default(0), // 收录顺序（ModSecurity 语义：同 phase 内按收录顺序执行）
     name: varchar("name", { length: 255 }).notNull(),
     description: text("description"),
     category: varchar("category", { length: 48 }).notNull().default("custom"), // sqli | xss | rce | lfi | rfi | scanner | protocol | custom
@@ -109,6 +111,11 @@ export const wafLogs = pgTable(
     matchedData: text("matched_data"),
     statusCode: integer("status_code"),
     latencyMs: integer("latency_ms"),
+    // 人工/AI 研判标记：false_positive 误报 | confirmed 确认攻击 | missed 漏报
+    verdict: varchar("verdict", { length: 24 }),
+    verdictNote: text("verdict_note"),
+    verdictAt: timestamp("verdict_at", { withTimezone: true }),
+    verdictBy: varchar("verdict_by", { length: 32 }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
@@ -117,6 +124,7 @@ export const wafLogs = pgTable(
     index("waf_logs_created_at_idx").on(table.createdAt),
     index("waf_logs_category_idx").on(table.category),
     index("waf_logs_client_ip_idx").on(table.clientIp),
+    index("waf_logs_verdict_idx").on(table.verdict),
   ]
 );
 
@@ -146,4 +154,48 @@ export const wafSettings = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [uniqueIndex("waf_settings_key_uidx").on(table.key)]
+);
+
+// AI 大模型配置（多 provider，设置页管理；未配置时回退平台默认模型）
+export const llmConfigs = pgTable(
+  "llm_configs",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().default(sql`gen_random_uuid()`),
+    name: varchar("name", { length: 128 }).notNull(),
+    provider: varchar("provider", { length: 32 }).notNull().default("openai-compatible"), // openai-compatible | anthropic | coze-default
+    baseUrl: varchar("base_url", { length: 512 }),
+    apiKey: text("api_key"),
+    model: varchar("model", { length: 128 }).notNull(),
+    temperature: real("temperature"),
+    maxTokens: integer("max_tokens"),
+    topP: real("top_p"),
+    extraParams: jsonb("extra_params"), // 其他 OpenAI 兼容参数（如 presence_penalty 等）
+    isDefault: boolean("is_default").notNull().default(false),
+    enabled: boolean("enabled").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("llm_configs_is_default_idx").on(table.isDefault)]
+);
+
+// AI 助手写操作变更记录（执行前快照，支持一键回滚）
+export const changeLogs = pgTable(
+  "change_logs",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().default(sql`gen_random_uuid()`),
+    tool: varchar("tool", { length: 64 }).notNull(), // create_rule | update_rule | delete_rule | update_app | update_settings ...
+    targetType: varchar("target_type", { length: 32 }).notNull(), // rule | app | ruleset | settings | log
+    targetId: varchar("target_id", { length: 64 }),
+    description: text("description").notNull(), // 人类可读的变更说明
+    beforeState: jsonb("before_state"), // 变更前快照（删除/修改类）
+    afterState: jsonb("after_state"), // 变更后快照（新增/修改类）
+    status: varchar("status", { length: 16 }).notNull().default("applied"), // applied | rolled_back
+    source: varchar("source", { length: 24 }).notNull().default("ai-chat"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    rolledBackAt: timestamp("rolled_back_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("change_logs_created_at_idx").on(table.createdAt),
+    index("change_logs_status_idx").on(table.status),
+  ]
 );

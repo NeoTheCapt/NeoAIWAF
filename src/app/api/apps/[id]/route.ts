@@ -10,6 +10,30 @@ export const dynamic = "force-dynamic";
 
 type Ctx = { params: Promise<{ id: string }> };
 
+// 应用详情
+export async function GET(_request: NextRequest, ctx: Ctx) {
+  try {
+    const { id } = await ctx.params;
+    const db = getSupabaseClient();
+    const { data, error } = await db.from("protected_apps").select("*").eq("id", id).maybeSingle();
+    if (error) return fail(error.message, 500);
+    if (!data) return fail("应用不存在", 404);
+    const row = data as Record<string, unknown>;
+    let ruleSetName: string | null = null;
+    if (row.rule_set_id) {
+      const { data: rs } = await db
+        .from("rule_sets")
+        .select("name")
+        .eq("id", row.rule_set_id as string)
+        .maybeSingle();
+      ruleSetName = (rs?.name as string | undefined) ?? null;
+    }
+    return ok({ ...row, rule_set_name: ruleSetName });
+  } catch (e) {
+    return fail(e instanceof Error ? e.message : "查询失败", 500);
+  }
+}
+
 export async function PATCH(request: NextRequest, ctx: Ctx) {
   try {
     const { id } = await ctx.params;

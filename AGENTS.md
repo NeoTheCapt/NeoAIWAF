@@ -1,6 +1,6 @@
 # 项目上下文
 
-NeoAIWAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式接入应用的 AI Web 应用防火墙平台。
+NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWASP CRS 4.28.0 原版规则，以反向代理方式接入应用的 AI Web 应用防火墙平台。
 
 ### 版本技术栈
 
@@ -26,26 +26,35 @@ NeoAIWAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式接
 │   │   │   ├── stats/                   # 仪表盘聚合统计
 │   │   │   ├── settings/                # 平台配置
 │   │   │   ├── system/info/             # 部署拓扑（后台/网关/下游地址）
-│   │   │   ├── ai/audit/                # AI 审计报告生成（SSE 流式）
+│   │   │   ├── ai/audit/                # AI 审计报告生成（SSE 流式，保留兼容；审计已并入 chat 模板）
 │   │   │   ├── ai/generate-rule/        # AI 生成 SecRule（invoke + 解析校验）
 │   │   │   ├── audit/                   # 审计报告查询/删除
-│   │   │   └── chat/                    # AI 安全助手（SSE 流式）
+│   │   │   ├── chat/ + chat/confirm/    # AI 安全助手（SSE 流式+工具协议）/ 写操作确认执行
+│   │   │   ├── changes/ + [id]/rollback/# 变更记录查询 / 回滚
+│   │   │   ├── llm-configs/ + [id]/test/# LLM 多 provider 配置 CRUD + 连接测试
+│   │   │   └── logs/[id]/verdict/       # 日志误报/漏报研判标记
 │   │   ├── page.tsx                     # 仪表盘
 │   │   ├── apps|rules|logs|audit|chat|settings/page.tsx
 │   ├── lib/
 │   │   ├── gateway/server.ts            # WAF 网关（一体化反代 + /__waf/inspect 外置检测端点，5100）
 │   │   ├── demo-shop/server.ts          # 独立演示业务站点/下游上游（端口 WAF_DEMO_PORT=5200）
 │   │   ├── waf/
-│   │   │   ├── parser.ts                # SecRule 语法解析（变量/操作符/动作/链式）
-│   │   │   ├── operators.ts             # @rx/@pm/@detectSQLi 等操作符与 t: 转换函数
-│   │   │   ├── engine.ts                # 变量求值、规则链评估、buildArgs
-│   │   │   ├── store.ts                 # DB 规则加载 + 15s 编译缓存
-│   │   │   ├── seed.ts                  # 内置规则集/演示应用种子（SEED_VERSION 版本化幂等 upsert）
+│   │   │   ├── parser.ts                # SecRule 语法解析（含 SecAction/SecDefaultAction/SecMarker/setvar/skipAfter）
+│   │   │   ├── operators.ts             # 操作符（含 @pmFromFile/@validateByteRange）与 t: 转换函数
+│   │   │   ├── engine.ts                # 变量求值、TX 宏展开、setvar 执行、规则链评估、异常评分
+│   │   │   ├── store.ts                 # DB 规则加载 + 15s 编译缓存（defaultAction 聚合、(phase,sort_order) 排序）
+│   │   │   ├── seed.ts                  # 内置规则集（含 CRS 原版集）/演示应用种子（SEED_VERSION 版本化幂等 upsert）
 │   │   │   ├── block-page.ts            # 403 拦截页
 │   │   │   ├── log.ts                   # 访问/拦截日志写入
 │   │   │   └── types.ts
+│   │   ├── ai/
+│   │   │   ├── tools.ts                 # AI 工具注册表（11 读 + 10 写，写操作快照+回滚）
+│   │   │   └── orchestrator.ts          # tool_call 协议编排、确认挂起、SSE 事件流
 │   │   ├── llm.ts                       # LLMClient 工厂 + sseResponse 工具
+│   │   └── llm/provider.ts              # 多 provider 调用层（coze-default/openai-compatible/anthropic）
 │   └── storage/database/shared/schema.ts# Drizzle 表结构（改动后 coze-coding-ai db upgrade）
+├── crs-data/                            # CRS 4.28.0 原版资源：crs-rules.json（321 条种子）+ 25 个 .data 文件
+├── scripts/import-crs.mjs               # CRS tarball → crs-data 收录工具（可重跑）
 ├── DESIGN.md                            # 视觉设计规范（暗色 SOC 风格）
 ```
 
@@ -59,9 +68,23 @@ NeoAIWAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式接
 - **流量接入**：网关按两级匹配定位应用——① `Host` 头命中 `protected_apps.domain`（生产语义，业务域名 CNAME 到网关）；② 首段路径命中 `slug`（沙箱预览语义，剥前缀后反代）。代理到 `upstream_url`。
 - **检测流程**：网关构造 WafRequestContext → `loadCompiledRules`（15s 缓存）→ `evaluateRequest` → 阻断（403 拦截页）/ 检测放行 / 放行，全程写 `waf_logs`。路由/上下文构造/规则评估已抽为复用函数（`resolveRouteFromParts`/`buildWafContext`/`evaluateWithRules`），一体化代理与 `/__waf/inspect` 共用。
 - **规则模式**：应用 `mode=protection` 拦截、`detection` 仅记录；规则 `action=block|log`。
+- **ModSecurity 兼容引擎（CRS 异常评分模型）**：规则按 `(phase, sort_order)` 稳定排序执行；支持 TX 变量（请求级，`%{tx.xxx}` 宏展开，**键统一小写 tx. 前缀**）、`setvar`（set/inc/dec，含 `&TX` 计数语义）、`capture` 捕获组写回 tx.0-9、SecAction 恒匹配、SecDefaultAction（未显式 deny 的 block 仅计分不拦截，显式 deny 必拦）、`skipAfter`+SecMarker 锚点跳转。CRS 语义：901 初始化阈值/分值 → 9xx 攻击规则 block+setvar 按 PL 记分 → 949 汇总 `blocking_inbound_anomaly_score` 超阈值 deny。
 - **RLS**：全部表已启用 RLS（无 anon 策略），仅服务端 service role 访问，禁止前端直连 DB。
 - **配置热生效**：管理端变更应用/规则/规则集/设置后，API 路由经 `src/lib/waf/reload.ts` 回环调用网关 `POST /__waf/reload`，即时失效网关进程内三层缓存（应用目录/规则编译/平台设置，`store.ts` 各带 15s TTL 兜底最终一致）。网关每请求经 `loadAppDirectory` 路由、`loadWafSettings` 读取引擎总开关（`engine_mode=off` 时旁路检测仅代理+记录）。
 - **内部端点鉴权**：`/__waf/inspect`、`/__waf/reload` 由 `isInternalAuthorized` 把关——配置 `WAF_INTERNAL_TOKEN` 时校验 `X-WAF-Internal-Token` 请求头（compose 双服务跨容器调用），未配置时仅允许回环。
+
+## AI 工具体系（chat 助手）
+
+- **协议**：提示词约定模型输出 ```tool_call JSON 块；`orchestrator.ts` 解析执行，读工具自动回注（限轮次），最终 stream 回答；SSE 事件类型 `delta/tool/confirmation_required/done/error`。
+- **工具注册表**（`src/lib/ai/tools.ts`）：读 11 个（query_logs/get_log/get_stats/list_apps/get_app/list_rulesets/list_rules/get_rule/get_settings/get_llm_configs/list_changes）+ 写 10 个（create_rule/update_rule/delete_rule/create_app/update_app/delete_app/update_setting/mark_log/save_audit_report/rollback_change）。
+- **写操作确认流**：写工具不直接执行——发 `confirmation_required` 事件挂起（确认项存内存 Map，重启失效）→ 前端确认卡片 → `POST /api/chat/confirm` 执行 → `change_logs` 记录 before/after 快照 → `triggerGatewayReload` 热生效。
+- **回滚**：`POST /api/changes/[id]/rollback` 按快照反向操作（恢复/重建/删除），原记录标 `rolled_back` 并新增一条 rollback 记录。
+- **LLM 配置**：`llm_configs` 表多 provider（coze-default/openai-compatible/anthropic），`provider.ts` 的 `resolveActiveConfig()` 取 is_default+enabled 配置（带缓存，`invalidateLLMConfigCache` 失效）；api_key 返回时脱敏（api_key_masked/has_api_key）。设置页卡片管理 + 连接测试。
+- **审计合并**：审计报告生成已并入 chat prompt 模板（前端模板按钮/`/chat?prompt=` 自动发送），`save_audit_report` 写工具落库；`/api/ai/audit` 旧流式路由保留兼容。
+
+## 日志研判闭环
+
+- `waf_logs` 增加 `verdict`（false_positive/false_negative/confirmed）/`verdict_note`/`verdict_at`/`verdict_by` 列；日志页行内标记 + 详情抽屉「研判处置」+「移交 AI」按钮（跳 `/chat?prompt=` 携带上下文，由 AI 用规则写工具压制误报/补漏报覆盖）。
 
 ## 高性能接入层（OpenResty，生产推荐）
 
@@ -95,11 +118,15 @@ NeoAIWAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式接
 - API 统一返回 `{success, data | error}`（见 `src/lib/api.ts` 的 `ok/fail`）。
 - LLM 功能默认流式：后端 `sseResponse` + 前端 `reader.getReader()` 增量渲染；仅 `generate-rule` 因需 JSON 解析校验使用 `invoke`。
 
-### SecRule 子集约束
+### SecRule 子集约束（ModSecurity 兼容引擎）
 
-- 支持变量：ARGS、ARGS_NAMES、REQUEST_URI、REQUEST_FILENAME、REQUEST_METHOD、QUERY_STRING、REQUEST_BODY、REQUEST_HEADERS[:Name]、REQUEST_COOKIES[:Name]、REMOTE_ADDR。
-- 支持操作符：@rx @pm @contains @streq @beginsWith @endsWith @within @gt @ge @lt @eq @detectSQLi @detectXSS @ipMatch 及 `!` 取反；支持 chain、phase、t: 转换（none/lowercase/urlDecode/urlDecodeUni/htmlEntityDecode/removeWhitespace/compressWhitespace）。
+- 支持变量：ARGS、ARGS_NAMES、REQUEST_URI、REQUEST_FILENAME、REQUEST_BASENAME、REQUEST_LINE、REQUEST_METHOD、QUERY_STRING、REQUEST_BODY、REQUEST_HEADERS[:Name]、REQUEST_HEADERS_NAMES、REQUEST_COOKIES[:Name]、REQUEST_COOKIES_NAMES、REMOTE_ADDR、TX[:name]（含 `&TX` 计数）、XML（空集合占位）。
+- 支持操作符：@rx @pm @pmFromFile（读 crs-data/*.data，带缓存）@contains @streq @beginsWith @endsWith @within @gt @ge @lt @eq @detectSQLi @detectXSS @ipMatch @validateByteRange 及 `!` 取反。
+- t: 转换：none/lowercase/urlDecode/urlDecodeUni/htmlEntityDecode/removeWhitespace/compressWhitespace/cmdLine/jsDecode/removeComments/removeCommentsChar/replaceComments/normalisePath/normalisePathWin/removeNulls/cssDecode/escapeSeqDecode/utf8toUnicode。
+- 动作：chain、phase、setvar（set/inc/dec）、capture、skipAfter、logdata；SecAction/SecDefaultAction/SecMarker 由 parser 识别。
 - **陷阱**：pattern 内含 `"` 或 `\` 时必须按 `\\` `\"` 转义写入 SecRule 文本（parser 会反转义），否则规则解析失败被跳过。
+- **TX 键大小写**：`%{tx.xxx}` 宏展开与 setvar 写入一律使用小写 tx. 前缀键，混用大小写会导致评分失效（历史 bug）。
+- **CRS 收录边界**：crs-data/crs-rules.json 收录 320/351 条原版规则（91%）；含 MATCHED_VAR 引用、ctl、persistent 集合等语义偏差项已跳过（见 scripts/import-crs.mjs 输出）。
 
 ### Hydration 问题防范
 
@@ -108,5 +135,7 @@ NeoAIWAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式接
 ## 验证
 
 - 所有检查与接口测试必须经 `test_run` 执行（自动跑 `pnpm lint --quiet` / `pnpm ts-check`）。注意：`test_run` 会把 `localhost:<任意端口>` 重写为主端口 5000，网关（5100）/下游（5200）的端口级验证需用 exec_shell 直连 `127.0.0.1:5100`。
-- 关键回归用例（网关 5100 端口）：`/demo/api/products?q=1%27%20OR%20%271%27%3D%271` 应返回 403；`?q=phone` 应返回 200；`Host: demo-shop.neoaiwaf.local` 直接访问 `/api/products` 应命中域名路由。
+- 关键回归用例（网关 5100 端口）：`/demo/api/products?q=1%27%20OR%20%271%27%3D%271` 应返回 403（CRS 942100 libinjection 命中）；`/demo/search?q=<script>alert(1)</script>` 应返回 403；`?q=phone` 应返回 200；`Host: demo-shop.neoaiwaf.local` 直接访问 `/api/products` 应命中域名路由。
 - 公网网关域名上发起攻击载荷会被沙箱边缘代理拦截（444），属平台行为，不代表 WAF 失效。
+- **CRS 语义注意**：901 规则含无条件归零 SecAction，单步测试 949 评分会先被清零——属 CRS 正确语义，非 bug；评分链路须以完整请求（网关端到端）验证。
+- **PostgREST embedding 陷阱**：`protected_apps`→`rule_sets` 无外键，select 内嵌 `rule_sets(name)` 会 400；详情查询一律两步查询（先主表再关联表）。

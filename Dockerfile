@@ -45,6 +45,7 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/next.config.ts ./next.config.ts
 COPY --from=builder /app/tsconfig.json ./tsconfig.json
+COPY --from=builder /app/crs-data ./crs-data
 COPY docker/entrypoint.sh /usr/local/bin/neoaiwaf-entrypoint.sh
 
 # 非 root 运行；setcap 授权 node 绑定 80/443 特权端口；/app/tls 存放自签名证书（可挂载卷持久化）
