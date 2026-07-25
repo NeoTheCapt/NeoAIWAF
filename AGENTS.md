@@ -60,6 +60,16 @@ Aegis WAF —— 基于 ModSecurity 规则引擎理念、以反向代理方式�
 - **检测流程**：网关构造 WafRequestContext → `loadCompiledRules`（15s 缓存）→ `evaluateRequest` → 阻断（403 拦截页）/ 检测放行 / 放行，全程写 `waf_logs`。
 - **规则模式**：应用 `mode=protection` 拦截、`detection` 仅记录；规则 `action=block|log`。
 - **RLS**：全部表已启用 RLS（无 anon 策略），仅服务端 service role 访问，禁止前端直连 DB。
+- **配置热生效**：管理端变更应用/规则/规则集/设置后，API 路由经 `src/lib/waf/reload.ts` 回环调用网关 `POST /__waf/reload`（仅 127.0.0.1 可调用），即时失效网关进程内三层缓存（应用目录/规则编译/平台设置，`store.ts` 各带 15s TTL 兜底最终一致）。网关每请求经 `loadAppDirectory` 路由、`loadWafSettings` 读取引擎总开关（`engine_mode=off` 时旁路检测仅代理+记录）。
+
+## 容器化部署
+
+- **产物**：`Dockerfile`（三阶段：deps → builder → runner）、`docker/entrypoint.sh`、`docker-compose.yml`、`.env.example`、`.dockerignore`。
+- **端口**：容器内网关 HTTP=80、HTTPS=443（`WAF_GATEWAY_PORT`/`WAF_GATEWAY_TLS_PORT`），管理后台 5000，演示下游 5200（回环不对外，`WAF_DEMO_ENABLED=false` 可关）。EXPOSE 80/443/5000。
+- **TLS**：`WAF_TLS_ENABLED=true` 时网关并行 HTTPS 监听；证书经 `WAF_TLS_CERT_FILE`/`WAF_TLS_KEY_FILE`（/可选 `WAF_TLS_CA_FILE`）挂载，缺失时 entrypoint 自动生成自签名证书（`/app/tls`，可挂卷持久化）；`WAF_TLS_REDIRECT_HTTP=true` 开启 80→443 跳转。沙箱开发默认不启用 TLS。
+- **非 root 运行**：镜像内 `setcap cap_net_bind_service` 授权 node 绑定特权端口，进程以 `aegis` 用户运行。
+- **运行**：`cp .env.example .env` 填密钥（COZE_SUPABASE_*、COZE_WORKLOAD_IDENTITY_API_KEY、COZE_INTEGRATION_MODEL_BASE_URL）→ `docker compose up -d --build` 或 `docker build -t aegis-waf . && docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env aegis-waf`。
+- 容器内 `COZE_PROJECT_ENV=PROD`（Next 生产模式）；健康检查 `GET /__waf/health`。
 
 ## 包管理规范
 

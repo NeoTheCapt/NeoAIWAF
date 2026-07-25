@@ -5,6 +5,7 @@ import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
 import { parseRuleText, inferCategory } from "@/lib/waf/parser";
 import { invalidateRuleCache } from "@/lib/waf/store";
+import { triggerGatewayReload } from "@/lib/waf/reload";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -95,6 +96,7 @@ export async function POST(request: NextRequest) {
       .single();
     if (error) throw new Error(`创建规则失败: ${error.message}`);
     invalidateRuleCache(body.rule_set_id);
+    void triggerGatewayReload("规则创建");
     return ok(data);
   } catch (err) {
     return fail(err instanceof Error ? err.message : "创建失败", 500);

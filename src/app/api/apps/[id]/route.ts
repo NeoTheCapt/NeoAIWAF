@@ -3,6 +3,7 @@
 import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
+import { triggerGatewayReload } from "@/lib/waf/reload";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -47,6 +48,7 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
       .maybeSingle();
     if (error) throw new Error(`更新应用失败: ${error.message}`);
     if (!data) return fail("应用不存在", 404);
+    void triggerGatewayReload("应用更新");
     return ok(data);
   } catch (err) {
     return fail(err instanceof Error ? err.message : "更新失败", 500);
@@ -64,6 +66,7 @@ export async function DELETE(_request: NextRequest, ctx: Ctx) {
       .select("id");
     if (error) throw new Error(`删除应用失败: ${error.message}`);
     if (!data || data.length === 0) return fail("应用不存在", 404);
+    void triggerGatewayReload("应用删除");
     return ok({ deleted: true });
   } catch (err) {
     return fail(err instanceof Error ? err.message : "删除失败", 500);

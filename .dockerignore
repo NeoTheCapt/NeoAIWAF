@@ -1,0 +1,23 @@
+# 版本控制与本地产物
+.git
+.next
+dist
+node_modules
+tsconfig.tsbuildinfo
+next-env.d.ts
+
+# 日志与临时文件
+*.log
+.preview
+tmp
+
+# 环境变量（构建上下文不应携带密钥，运行时经 --env-file / -e 注入）
+.env
+.env.*
+!.env.example
+
+# 容器化自身
+Dockerfile
+.dockerignore
+docker-compose.yml
+docker/entrypoint.sh

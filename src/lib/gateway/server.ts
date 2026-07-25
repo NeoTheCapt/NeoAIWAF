@@ -5,16 +5,25 @@
 // 全部流量前置 WAF 检测：拦截返回 403，放行流式代理到下游上游应用。
 
 import { createServer, type IncomingMessage, type ServerResponse } from "http";
+import { createServer as createHttpsServer, type ServerOptions as HttpsServerOptions } from "https";
 import { Readable } from "stream";
-import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ensureSeed } from "@/lib/waf/seed";
-import { loadCompiledRules, resolveRuleSetId } from "@/lib/waf/store";
+import {
+  invalidateAppCache,
+  invalidateRuleCache,
+  invalidateSettingsCache,
+  loadAppDirectory,
+  loadCompiledRules,
+  loadWafSettings,
+  resolveRuleSetId,
+} from "@/lib/waf/store";
 import { buildArgs, evaluateRequest } from "@/lib/waf/engine";
 import { writeWafLog } from "@/lib/waf/log";
 import { blockPage } from "@/lib/waf/block-page";
 import type { ProtectedApp, RuleMatch, WafRequestContext } from "@/lib/waf/types";
 
 export const GATEWAY_PORT = Number(process.env.WAF_GATEWAY_PORT || 5100);
+export const GATEWAY_TLS_PORT = Number(process.env.WAF_GATEWAY_TLS_PORT || 5443);
 
 const HOP_BY_HOP = new Set([
   "host",
@@ -58,50 +67,33 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf-8");
 }
 
-/** 按 Host 域名查找应用（生产模式） */
-async function findAppByDomain(domain: string): Promise<ProtectedApp | null> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from("protected_apps")
-    .select("id, name, slug, domain, upstream_url, enabled, mode, rule_set_id")
-    .eq("domain", domain)
-    .maybeSingle();
-  if (error) throw new Error(`应用查询失败: ${error.message}`);
-  return (data as ProtectedApp | null) ?? null;
-}
-
-/** 按 slug 查找应用（沙箱预览模式） */
-async function findAppBySlug(slug: string): Promise<ProtectedApp | null> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from("protected_apps")
-    .select("id, name, slug, domain, upstream_url, enabled, mode, rule_set_id")
-    .eq("slug", slug)
-    .maybeSingle();
-  if (error) throw new Error(`应用查询失败: ${error.message}`);
-  return (data as ProtectedApp | null) ?? null;
-}
-
 interface RouteMatch {
   app: ProtectedApp;
   /** 命中的路径前缀（slug 预览模式下为 /<slug>，域名模式下为空） */
   prefix: string;
 }
 
+/** 经缓存应用目录解析路由（管理端变更后通过 /__waf/reload 即时刷新，兜底 15s TTL） */
 async function resolveRoute(req: IncomingMessage, url: URL): Promise<RouteMatch | null> {
+  const directory = await loadAppDirectory();
   // 1. Host 域名匹配（剥离端口）
   const host = String(req.headers.host ?? "").split(":")[0].toLowerCase();
   if (host) {
-    const byDomain = await findAppByDomain(host);
+    const byDomain = directory.byDomain.get(host);
     if (byDomain) return { app: byDomain, prefix: "" };
   }
   // 2. slug 路径回退（沙箱预览）
   const segment = url.pathname.split("/")[1] ?? "";
   if (segment) {
-    const bySlug = await findAppBySlug(segment);
+    const bySlug = directory.bySlug.get(segment);
     if (bySlug) return { app: bySlug, prefix: `/${segment}` };
   }
   return null;
+}
+
+function isLoopback(addr: string | undefined): boolean {
+  if (!addr) return false;
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -112,6 +104,19 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   if (url.pathname === "/__waf/health") {
     sendJson(res, 200, { status: "ok", engine: "aegis", time: new Date().toISOString() });
+    return;
+  }
+
+  // 内部热生效端点：管理端变更应用/规则/设置后调用，立即失效进程内全部缓存（仅允许本机回环）
+  if (url.pathname === "/__waf/reload") {
+    if (!isLoopback(req.socket.remoteAddress)) {
+      sendJson(res, 403, { error: "仅允许本机调用" });
+      return;
+    }
+    invalidateRuleCache();
+    invalidateAppCache();
+    invalidateSettingsCache();
+    sendJson(res, 200, { ok: true, reloaded_at: new Date().toISOString() });
     return;
   }
 
@@ -164,18 +169,21 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     remoteAddr: clientIp,
   };
 
-  // ---- 规则检测 ----
+  // ---- 规则检测（引擎总开关 engine_mode=off 时旁路检测，仅代理+记录） ----
   let blocked = false;
   let blockStatus = 403;
   let matches: RuleMatch[] = [];
   try {
-    const ruleSetId = await resolveRuleSetId(app.rule_set_id);
-    if (ruleSetId) {
-      const { ruleChains } = await loadCompiledRules(ruleSetId);
-      const result = evaluateRequest(wafCtx, ruleChains);
-      blocked = result.blocked;
-      blockStatus = result.status;
-      matches = result.matches;
+    const settings = await loadWafSettings();
+    if (settings.engineMode === "on") {
+      const ruleSetId = await resolveRuleSetId(app.rule_set_id);
+      if (ruleSetId) {
+        const { ruleChains } = await loadCompiledRules(ruleSetId);
+        const result = evaluateRequest(wafCtx, ruleChains);
+        blocked = result.blocked;
+        blockStatus = result.status;
+        matches = result.matches;
+      }
     }
   } catch (err) {
     console.error(`[waf-gateway] 规则评估失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -289,9 +297,37 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 }
 
-/** 启动独立 WAF 网关服务 */
-export function startGatewayServer(port: number = GATEWAY_PORT): void {
-  const server = createServer((req, res) => {
+export interface GatewayTlsMaterial {
+  cert: Buffer;
+  key: Buffer;
+  ca?: Buffer;
+}
+
+export interface GatewayStartOptions {
+  /** TLS 材料（证书+私钥），提供时启动 HTTPS 监听 */
+  tls?: GatewayTlsMaterial;
+  /** HTTPS 监听端口（默认 GATEWAY_TLS_PORT=5443，容器中为 443） */
+  tlsPort?: number;
+  /** HTTP 请求是否 301 重定向到 HTTPS（默认 false，保持双栈并行服务） */
+  redirectHttp?: boolean;
+}
+
+function requestListener(redirectHttp: boolean, tlsPort: number, tlsEnabled: boolean) {
+  return (req: IncomingMessage, res: ServerResponse) => {
+    // 可选：HTTP -> HTTPS 跳转（内部端点除外）
+    const isTlsConn = "encrypted" in req.socket && req.socket.encrypted === true;
+    if (
+      redirectHttp &&
+      tlsEnabled &&
+      !isTlsConn &&
+      !(req.url ?? "").startsWith("/__waf/")
+    ) {
+      const host = String(req.headers.host ?? "localhost").split(":")[0];
+      const portSuffix = tlsPort === 443 ? "" : `:${tlsPort}`;
+      res.writeHead(301, { location: `https://${host}${portSuffix}${req.url ?? "/"}` });
+      res.end();
+      return;
+    }
     handleRequest(req, res).catch((err) => {
       console.error("[waf-gateway] 请求处理异常:", err);
       if (!res.headersSent) {
@@ -300,11 +336,38 @@ export function startGatewayServer(port: number = GATEWAY_PORT): void {
         res.end();
       }
     });
-  });
+  };
+}
+
+/** 启动独立 WAF 网关服务（HTTP 必选；提供 TLS 材料时并行启动 HTTPS） */
+export function startGatewayServer(
+  port: number = GATEWAY_PORT,
+  options: GatewayStartOptions = {},
+): void {
+  const tlsPort = options.tlsPort ?? GATEWAY_TLS_PORT;
+  const redirectHttp = options.redirectHttp ?? false;
+  const listener = requestListener(redirectHttp, tlsPort, Boolean(options.tls));
+
+  const server = createServer(listener);
   server.on("error", (err) => {
     console.error("[waf-gateway] 服务错误:", err);
   });
   server.listen(port, () => {
     console.log(`[waf-gateway] Aegis WAF 网关已启动: http://0.0.0.0:${port}`);
   });
+
+  if (options.tls) {
+    const httpsOptions: HttpsServerOptions = {
+      cert: options.tls.cert,
+      key: options.tls.key,
+      ca: options.tls.ca,
+    };
+    const httpsServer = createHttpsServer(httpsOptions, listener);
+    httpsServer.on("error", (err) => {
+      console.error("[waf-gateway] HTTPS 服务错误:", err);
+    });
+    httpsServer.listen(tlsPort, () => {
+      console.log(`[waf-gateway] Aegis WAF 网关 HTTPS 已启动: https://0.0.0.0:${tlsPort}`);
+    });
+  }
 }

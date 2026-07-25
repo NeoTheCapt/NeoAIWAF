@@ -1,7 +1,7 @@
 // 规则加载与编译缓存（DB -> 已解析规则链）
 
 import { getSupabaseClient } from "@/storage/database/supabase-client";
-import type { ParsedRule, WafRuleRow } from "./types";
+import type { ParsedRule, ProtectedApp, WafRuleRow } from "./types";
 import { parseRuleText } from "./parser";
 
 interface CacheEntry {
@@ -84,3 +84,96 @@ export async function resolveRuleSetId(appRuleSetId: string | null): Promise<str
 }
 
 export type { WafRuleRow };
+
+/* ---------------- 应用目录缓存（网关路由热生效） ---------------- */
+
+export interface AppDirectory {
+  byDomain: Map<string, ProtectedApp>;
+  bySlug: Map<string, ProtectedApp>;
+  loadedAt: number;
+}
+
+let appDirectoryCache: AppDirectory | null = null;
+const APP_CACHE_TTL_MS = 15_000;
+
+type AppRow = Pick<
+  ProtectedApp,
+  "id" | "name" | "slug" | "domain" | "upstream_url" | "enabled" | "mode" | "rule_set_id"
+>;
+
+/** 加载应用路由目录（按域名/slug索引，带短 TTL 缓存，reload 时即时失效） */
+export async function loadAppDirectory(): Promise<AppDirectory> {
+  if (appDirectoryCache && Date.now() - appDirectoryCache.loadedAt < APP_CACHE_TTL_MS) {
+    return appDirectoryCache;
+  }
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from("protected_apps")
+    .select("id, name, slug, domain, upstream_url, enabled, mode, rule_set_id")
+    .limit(500);
+  if (error) throw new Error(`加载应用目录失败: ${error.message}`);
+
+  const byDomain = new Map<string, ProtectedApp>();
+  const bySlug = new Map<string, ProtectedApp>();
+  for (const app of (data ?? []) as AppRow[]) {
+    if (app.domain) byDomain.set(app.domain.toLowerCase(), app as ProtectedApp);
+    bySlug.set(app.slug, app as ProtectedApp);
+  }
+  appDirectoryCache = { byDomain, bySlug, loadedAt: Date.now() };
+  return appDirectoryCache;
+}
+
+/** 使应用目录缓存失效（应用变更后调用） */
+export function invalidateAppCache(): void {
+  appDirectoryCache = null;
+}
+
+/* ---------------- 平台设置缓存（引擎开关等热生效） ---------------- */
+
+export interface WafSettings {
+  engineMode: "on" | "off";
+  paranoiaLevel: number;
+  anomalyThreshold: number;
+  aiAuditEnabled: boolean;
+  logRetentionDays: number;
+}
+
+let settingsCache: { settings: WafSettings; loadedAt: number } | null = null;
+const SETTINGS_CACHE_TTL_MS = 15_000;
+
+const DEFAULT_SETTINGS: WafSettings = {
+  engineMode: "on",
+  paranoiaLevel: 1,
+  anomalyThreshold: 5,
+  aiAuditEnabled: true,
+  logRetentionDays: 30,
+};
+
+/** 加载平台设置（带短 TTL 缓存，reload 时即时失效） */
+export async function loadWafSettings(): Promise<WafSettings> {
+  if (settingsCache && Date.now() - settingsCache.loadedAt < SETTINGS_CACHE_TTL_MS) {
+    return settingsCache.settings;
+  }
+  const client = getSupabaseClient();
+  const { data, error } = await client.from("waf_settings").select("key, value").limit(100);
+  if (error) throw new Error(`加载平台设置失败: ${error.message}`);
+
+  const map = new Map<string, unknown>();
+  for (const row of (data ?? []) as Array<{ key: string; value: unknown }>) {
+    map.set(row.key, row.value);
+  }
+  const settings: WafSettings = {
+    engineMode: map.get("engine_mode") === "off" ? "off" : "on",
+    paranoiaLevel: Number(map.get("paranoia_level") ?? DEFAULT_SETTINGS.paranoiaLevel) || DEFAULT_SETTINGS.paranoiaLevel,
+    anomalyThreshold: Number(map.get("anomaly_threshold") ?? DEFAULT_SETTINGS.anomalyThreshold) || DEFAULT_SETTINGS.anomalyThreshold,
+    aiAuditEnabled: map.get("ai_audit_enabled") !== false,
+    logRetentionDays: Number(map.get("log_retention_days") ?? DEFAULT_SETTINGS.logRetentionDays) || DEFAULT_SETTINGS.logRetentionDays,
+  };
+  settingsCache = { settings, loadedAt: Date.now() };
+  return settings;
+}
+
+/** 使平台设置缓存失效（设置变更后调用） */
+export function invalidateSettingsCache(): void {
+  settingsCache = null;
+}

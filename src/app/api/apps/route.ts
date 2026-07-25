@@ -4,6 +4,7 @@ import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ensureSeed } from "@/lib/waf/seed";
 import { ok, fail } from "@/lib/api";
+import { triggerGatewayReload } from "@/lib/waf/reload";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -81,6 +82,7 @@ export async function POST(request: NextRequest) {
       if (error.code === "23505") return fail(`接入标识 "${body.slug}" 已被占用`);
       throw new Error(`创建应用失败: ${error.message}`);
     }
+    void triggerGatewayReload("应用创建");
     return ok(data);
   } catch (err) {
     return fail(err instanceof Error ? err.message : "创建失败", 500);

@@ -1,0 +1,25 @@
+# Aegis WAF all-in-one 编排（便捷方式；根 Dockerfile 单容器即可完整运行）
+# 使用：cp .env.example .env 并填入密钥后，docker compose up -d --build
+services:
+  aegis:
+    build: .
+    image: aegis-waf:latest
+    container_name: aegis-waf
+    ports:
+      - "80:80"       # WAF 网关 HTTP —— 业务流量唯一入口
+      - "443:443"     # WAF 网关 HTTPS —— TLS 终止
+      - "5000:5000"   # 管理后台控制台
+    env_file:
+      - .env
+    environment:
+      WAF_TLS_ENABLED: "true"
+      WAF_TLS_REDIRECT_HTTP: "false"
+      WAF_DEMO_ENABLED: "true"
+    volumes:
+      # 持久化 TLS 证书：放置生产证书 tls.crt / tls.key 于此卷即被加载；
+      # 留空则首次启动自动生成自签名证书并复用。
+      - aegis-tls:/app/tls
+    restart: unless-stopped
+
+volumes:
+  aegis-tls:

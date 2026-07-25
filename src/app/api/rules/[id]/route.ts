@@ -5,6 +5,7 @@ import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
 import { parseRuleText, inferCategory } from "@/lib/waf/parser";
 import { invalidateRuleCache } from "@/lib/waf/store";
+import { triggerGatewayReload } from "@/lib/waf/reload";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -71,6 +72,7 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
       .maybeSingle();
     if (error) throw new Error(`更新规则失败: ${error.message}`);
     invalidateRuleCache(existing.rule_set_id);
+    void triggerGatewayReload("规则更新");
     return ok(data);
   } catch (err) {
     return fail(err instanceof Error ? err.message : "更新失败", 500);
@@ -92,6 +94,7 @@ export async function DELETE(_request: NextRequest, ctx: Ctx) {
     const { error } = await client.from("waf_rules").delete().eq("id", id);
     if (error) throw new Error(`删除规则失败: ${error.message}`);
     invalidateRuleCache(existing.rule_set_id);
+    void triggerGatewayReload("规则删除");
     return ok({ deleted: true });
   } catch (err) {
     return fail(err instanceof Error ? err.message : "删除失败", 500);

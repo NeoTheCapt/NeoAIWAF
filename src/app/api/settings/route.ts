@@ -4,6 +4,8 @@ import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ensureSeed } from "@/lib/waf/seed";
 import { ok, fail } from "@/lib/api";
+import { invalidateSettingsCache } from "@/lib/waf/store";
+import { triggerGatewayReload } from "@/lib/waf/reload";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -48,6 +50,8 @@ export async function PUT(request: NextRequest) {
       .select()
       .maybeSingle();
     if (error) throw new Error(`更新配置失败: ${error.message}`);
+    invalidateSettingsCache();
+    void triggerGatewayReload("平台设置更新");
     return ok(data);
   } catch (err) {
     return fail(err instanceof Error ? err.message : "更新失败", 500);
