@@ -917,7 +917,8 @@ function RuleTestDialog({
           },
         }),
       });
-      const json = (await res.json()) as ApiJson<{
+      const raw = await res.text();
+      let json: ApiJson<{
         blocked: boolean;
         matches: Array<{
           ruleId: number;
@@ -927,6 +928,11 @@ function RuleTestDialog({
           action: string;
         }>;
       }>;
+      try {
+        json = JSON.parse(raw) as typeof json;
+      } catch {
+        throw new Error(t.rules.sandboxUnavailable);
+      }
       if (!json.success || !json.data) throw new Error(json.error ?? t.rules.sandboxFailed);
       setResult(json.data);
     } catch (err) {

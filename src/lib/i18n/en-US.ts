@@ -262,6 +262,7 @@ export const enUS: Messages = {
     sandboxRun: "Evaluate",
     sandboxRunning: "Evaluating…",
     sandboxFailed: "Evaluation failed",
+    sandboxUnavailable: "Evaluation service temporarily unavailable (the service may be restarting) — please retry",
     sandboxBlocked: "Verdict: Blocked (403)",
     sandboxLogged: "Verdict: Matched, log only",
     sandboxPassed: "Verdict: Passed (no match)",

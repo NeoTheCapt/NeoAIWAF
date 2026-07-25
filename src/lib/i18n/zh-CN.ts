@@ -257,6 +257,7 @@ export const zhCN = {
     sandboxRun: "执行评估",
     sandboxRunning: "评估中…",
     sandboxFailed: "调试失败",
+    sandboxUnavailable: "评估服务暂不可用（服务可能正在重启），请稍后重试",
     sandboxBlocked: "判定：拦截（403）",
     sandboxLogged: "判定：命中但仅记录",
     sandboxPassed: "判定：放行（未命中）",
