@@ -4,6 +4,7 @@ import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
 import { invalidateLLMConfigCache } from "@/lib/llm/provider";
+import { requireAdmin, isGuardFail } from "@/lib/auth/guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -32,10 +33,13 @@ function maskKey(key: string | null): string | null {
 }
 
 export function serializeConfig(row: Record<string, unknown>) {
-  return { ...row, api_key: undefined, api_key_masked: maskKey((row.api_key as string) ?? null), has_api_key: Boolean(row.api_key) };
+  const { api_key: _removed, extra_params: _ep, ...safe } = row;
+  return { ...safe, api_key_masked: maskKey((row.api_key as string) ?? null), has_api_key: Boolean(row.api_key) };
 }
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const guard = await requireAdmin(request);
+  if (isGuardFail(guard)) return guard.response;
   const client = getSupabaseClient();
   const { data, error } = await client.from("llm_configs").select("*").order("created_at", { ascending: true });
   if (error) return fail(error.message, 500);
@@ -43,6 +47,8 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
+  const guard = await requireAdmin(request);
+  if (isGuardFail(guard)) return guard.response;
   const body = (await request.json()) as ConfigPayload;
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const provider = typeof body.provider === "string" ? body.provider : "";

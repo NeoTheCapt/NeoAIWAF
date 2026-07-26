@@ -5,6 +5,7 @@ import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
 import { invalidateLLMConfigCache, testConnection, type LLMConfigRow } from "@/lib/llm/provider";
 import { serializeConfig } from "@/app/api/llm-configs/route";
+import { requireAdmin, isGuardFail } from "@/lib/auth/guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,6 +13,8 @@ export const dynamic = "force-dynamic";
 type Ctx = { params: Promise<{ id: string }> };
 
 export async function PATCH(request: NextRequest, context: Ctx) {
+  const guard = await requireAdmin(request);
+  if (isGuardFail(guard)) return guard.response;
   const { id } = await context.params;
   const body = (await request.json()) as Record<string, unknown>;
   const patch: Record<string, unknown> = {};
@@ -36,7 +39,9 @@ export async function PATCH(request: NextRequest, context: Ctx) {
   return ok(serializeConfig(data as Record<string, unknown>));
 }
 
-export async function DELETE(_request: NextRequest, context: Ctx) {
+export async function DELETE(request: NextRequest, context: Ctx) {
+  const guard = await requireAdmin(request);
+  if (isGuardFail(guard)) return guard.response;
   const { id } = await context.params;
   const client = getSupabaseClient();
   const { error } = await client.from("llm_configs").delete().eq("id", id);
@@ -46,6 +51,8 @@ export async function DELETE(_request: NextRequest, context: Ctx) {
 }
 
 export async function POST(request: NextRequest, context: Ctx) {
+  const guard = await requireAdmin(request);
+  if (isGuardFail(guard)) return guard.response;
   const { id } = await context.params;
   const url = new URL(request.url);
   const action = url.searchParams.get("action");

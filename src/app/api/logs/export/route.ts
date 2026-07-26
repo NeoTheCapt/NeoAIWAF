@@ -2,12 +2,17 @@
 
 import { NextRequest } from "next/server";
 import { buildLogQuery } from "../route";
+import { requireAdmin, isGuardFail } from "@/lib/auth/guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 function csvEscape(value: unknown): string {
-  const s = value === null || value === undefined ? "" : String(value);
+  let s = value === null || value === undefined ? "" : String(value);
+  // 防止 CSV 公式注入：以 = + - @ 开头的值前加单引号
+  if (/^[=+\-@]/.test(s)) {
+    s = `'${s}`;
+  }
   if (/[",\n\r]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
@@ -15,6 +20,8 @@ function csvEscape(value: unknown): string {
 }
 
 export async function GET(request: NextRequest) {
+  const guard = await requireAdmin(request);
+  if (isGuardFail(guard)) return guard.response;
   try {
     const sp = request.nextUrl.searchParams;
     const { data, error } = await buildLogQuery(sp)

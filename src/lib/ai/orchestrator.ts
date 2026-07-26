@@ -89,12 +89,32 @@ function parseToolCall(text: string): ToolCall | null {
 
 export interface PendingConfirmation {
   id: string;
+  userId: string;
   prepared: PreparedWrite;
   messages: ChatMessage[];
   expiresAt: number;
 }
 
 const pendingConfirmations = new Map<string, PendingConfirmation>();
+
+// 定期清理过期确认项（每 5 分钟）
+const GC_INTERVAL = 5 * 60_000;
+let gcTimer: ReturnType<typeof setInterval> | null = null;
+
+function ensureGcTimer(): void {
+  if (gcTimer) return;
+  gcTimer = setInterval(() => {
+    gcPending();
+    if (pendingConfirmations.size === 0 && gcTimer) {
+      clearInterval(gcTimer);
+      gcTimer = null;
+    }
+  }, GC_INTERVAL);
+  // 不阻止进程退出
+  if (gcTimer && typeof gcTimer === "object" && "unref" in gcTimer) {
+    gcTimer.unref();
+  }
+}
 
 function gcPending(): void {
   const now = Date.now();
@@ -138,6 +158,7 @@ async function* replayText(text: string): AsyncGenerator<string> {
 export async function* runOrchestration(
   request: NextRequest,
   history: ChatMessage[],
+  userId?: string,
 ): AsyncGenerator<ChatEvent> {
   const messages: ChatMessage[] = [{ role: "system", content: buildSystemPrompt() }, ...history];
 
@@ -185,11 +206,13 @@ export async function* runOrchestration(
       const confirmationId = randomUUID();
       const pending: PendingConfirmation = {
         id: confirmationId,
+        userId: userId ?? "",
         prepared,
         messages: [...messages, { role: "assistant", content: assistantText }],
         expiresAt: Date.now() + 10 * 60_000,
       };
       pendingConfirmations.set(confirmationId, pending);
+      ensureGcTimer();
       yield {
         type: "confirmation_required",
         confirmation_id: confirmationId,

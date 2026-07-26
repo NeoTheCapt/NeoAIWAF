@@ -471,6 +471,13 @@ export async function prepareWriteTool(name: string, args: Record<string, unknow
     case "update_setting": {
       const key = String(args.key ?? "").trim();
       if (!key) throw new Error("缺少配置键 key");
+      // 仅允许修改白名单内的配置项，防止 AI 误改/恶意修改关键配置
+      const ALLOWED_SETTING_KEYS = new Set([
+        "engine_mode", "chat_retention_days", "block_page_title", "block_page_message",
+      ]);
+      if (!ALLOWED_SETTING_KEYS.has(key)) {
+        throw new Error(`配置项 "${key}" 不在允许修改的白名单内（允许：${[...ALLOWED_SETTING_KEYS].join(", ")}）`);
+      }
       if (key === "engine_mode" && !["on", "detection", "off"].includes(String(args.value))) {
         throw new Error("engine_mode 仅支持 on / detection / off");
       }

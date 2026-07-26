@@ -765,8 +765,12 @@ async function handleUpgrade(
       path = path.slice(route.prefix.length) || "/";
     }
     const upstreamSocket = isTls
-      ? tlsConnect({ host: upstream.hostname, port, servername: upstream.hostname })
-      : netConnect({ host: upstream.hostname, port });
+      ? tlsConnect({ host: upstream.hostname, port, servername: upstream.hostname, timeout: 10_000 })
+      : netConnect({ host: upstream.hostname, port, timeout: 10_000 });
+    upstreamSocket.on("timeout", () => {
+      upstreamSocket.destroy();
+      socket.destroy();
+    });
     upstreamSocket.on("connect", () => {
       const lines = [`${req.method ?? "GET"} ${path} HTTP/${req.httpVersion}`];
       for (const [key, value] of Object.entries(req.headers)) {
