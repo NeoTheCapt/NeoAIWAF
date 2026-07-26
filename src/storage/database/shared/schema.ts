@@ -49,6 +49,41 @@ export const protectedApps = pgTable(
     tlsEnabled: boolean("tls_enabled").notNull().default(false),
     tlsCert: text("tls_cert"),
     tlsKey: text("tls_key"),
+    /** 请求日志记录配置：headers 记录模式/指定头列表/请求体开关/敏感头遮罩 */
+    logConfig: jsonb("log_config")
+      .$type<{
+        headers?: "all" | "none" | "list";
+        header_list?: string[];
+        log_body?: boolean;
+        mask_headers?: string[];
+      }>()
+      .notNull()
+      .default({ headers: "all", header_list: [], log_body: false, mask_headers: ["authorization", "cookie", "x-api-key", "proxy-authorization"] }),
+    /** Basic Auth 访问控制（密码仅存 bcrypt 哈希，读取接口不返回哈希） */
+    basicAuth: jsonb("basic_auth")
+      .$type<{ enabled?: boolean; realm?: string; users?: { username: string; password_hash: string }[] }>()
+      .notNull()
+      .default({ enabled: false, realm: "Restricted", users: [] }),
+    /** IP 访问控制：deny 优先；allow 非空时为白名单语义（CIDR 或单 IP） */
+    ipAcl: jsonb("ip_acl")
+      .$type<{ allow?: string[]; deny?: string[] }>()
+      .notNull()
+      .default({ allow: [], deny: [] }),
+    /** 请求/响应头改写（set 覆盖、remove 删除） */
+    headerOps: jsonb("header_ops")
+      .$type<{
+        request_set?: Record<string, string>;
+        request_remove?: string[];
+        response_set?: Record<string, string>;
+        response_remove?: string[];
+      }>()
+      .notNull()
+      .default({ request_set: {}, request_remove: [], response_set: {}, response_remove: [] }),
+    /** 维护模式：开启后全部请求返回 503 维护页 */
+    maintenance: jsonb("maintenance")
+      .$type<{ enabled?: boolean; message?: string }>()
+      .notNull()
+      .default({ enabled: false, message: "" }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
@@ -58,6 +93,28 @@ export const protectedApps = pgTable(
     index("protected_apps_enabled_idx").on(table.enabled),
     index("protected_apps_rule_set_id_idx").on(table.ruleSetId),
   ]
+);
+
+// 应用路径路由规则（最长前缀优先，命中后代理到规则 upstream 并按需重写路径）
+export const appRoutes = pgTable(
+  "app_routes",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().default(sql`gen_random_uuid()`),
+    appId: varchar("app_id", { length: 36 })
+      .notNull()
+      .references(() => protectedApps.id, { onDelete: "cascade" }),
+    /** 匹配的路径前缀（段边界匹配，如 /api 命中 /api/users 不命中 /apix） */
+    pathPrefix: varchar("path_prefix", { length: 512 }).notNull(),
+    /** 命中后的目标上游基地址 */
+    upstreamUrl: text("upstream_url").notNull(),
+    /** 路径重写：非空时将 path_prefix 部分替换为该值（"/" 等价于剥离前缀） */
+    rewritePrefix: varchar("rewrite_prefix", { length: 512 }),
+    /** 同长度前缀时的优先级（大者先） */
+    priority: integer("priority").notNull().default(0),
+    enabled: boolean("enabled").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("app_routes_app_id_idx").on(table.appId)]
 );
 
 // 规则集（版本管理）
@@ -129,6 +186,10 @@ export const wafLogs = pgTable(
     matchedData: text("matched_data"),
     statusCode: integer("status_code"),
     latencyMs: integer("latency_ms"),
+    /** 按应用 log_config 过滤后的请求头（null=未记录） */
+    headers: jsonb("headers").$type<Record<string, string>>(),
+    /** 请求体记录（log_config.log_body=true 时，截断 4KB） */
+    requestBody: text("request_body"),
     // 人工/AI 研判标记：false_positive 误报 | confirmed 确认攻击 | missed 漏报
     verdict: varchar("verdict", { length: 24 }),
     verdictNote: text("verdict_note"),

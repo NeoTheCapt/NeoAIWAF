@@ -20,4 +20,7 @@ COPY docker/gateway/lua/ /etc/nginx/lua/
 EXPOSE 80 443
 
 # 等待 TLS 证书就绪（app 容器首次启动自动生成自签名证书到共享卷）
-CMD ["sh", "-c", "until [ -s /etc/nginx/tls/tls.crt ] && [ -s /etc/nginx/tls/tls.key ]; do echo '[gateway] 等待 TLS 证书就绪...'; sleep 2; done; openresty -g 'daemon off;'"]
+# 启动前按 WAF_REAL_IP_FROM（逗号分隔的信任代理 CIDR）生成 real_ip 配置：
+# 部署在 LB/CDN/前置反代之后时，nginx 层直接还原真实客户端 IP（$remote_addr），
+# 使 access log、Lua 上报 client_ip、传递下游的 X-Forwarded-For 链全部正确。
+CMD ["sh", "-c", "if [ -n \"$WAF_REAL_IP_FROM\" ]; then { echo '# generated from WAF_REAL_IP_FROM'; echo \"$WAF_REAL_IP_FROM\" | tr ',' '\\n' | sed 's/^ *//; s/ *$$//; /^$$/d; s/^/set_real_ip_from /; s/$$/;/'; echo 'real_ip_header X-Forwarded-For;'; echo 'real_ip_recursive on;'; } > /etc/nginx/conf.d/00-real-ip.conf; echo \"[gateway] real_ip 信任网段: $WAF_REAL_IP_FROM\"; fi; until [ -s /etc/nginx/tls/tls.crt ] && [ -s /etc/nginx/tls/tls.key ]; do echo '[gateway] 等待 TLS 证书就绪...'; sleep 2; done; openresty -g 'daemon off;'"]

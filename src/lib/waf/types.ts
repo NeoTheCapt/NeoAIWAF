@@ -114,8 +114,68 @@ export interface ProtectedApp {
   tls_enabled: boolean;
   tls_cert: string | null;
   tls_key: string | null;
+  /** 请求日志记录配置 */
+  log_config: AppLogConfig;
+  /** Basic Auth 访问控制 */
+  basic_auth: AppBasicAuth;
+  /** IP 访问控制（allow/deny CIDR 列表） */
+  ip_acl: AppIpAcl;
+  /** 请求/响应头改写 */
+  header_ops: AppHeaderOps;
+  /** 维护模式 */
+  maintenance: AppMaintenance;
   created_at: string;
   updated_at: string;
+}
+
+/** 应用请求日志记录配置 */
+export interface AppLogConfig {
+  /** headers 记录模式：all 全量 | none 不记录 | list 仅 header_list 指定 */
+  headers?: "all" | "none" | "list";
+  header_list?: string[];
+  /** 是否记录请求体（截断 4KB） */
+  log_body?: boolean;
+  /** 值遮罩的敏感头（小写） */
+  mask_headers?: string[];
+}
+
+/** 应用 Basic Auth 配置（密码仅存 bcrypt 哈希） */
+export interface AppBasicAuth {
+  enabled?: boolean;
+  realm?: string;
+  users?: { username: string; password_hash: string }[];
+}
+
+/** 应用 IP 访问控制：deny 优先；allow 非空时为白名单语义 */
+export interface AppIpAcl {
+  allow?: string[];
+  deny?: string[];
+}
+
+/** 应用请求/响应头改写配置 */
+export interface AppHeaderOps {
+  request_set?: Record<string, string>;
+  request_remove?: string[];
+  response_set?: Record<string, string>;
+  response_remove?: string[];
+}
+
+/** 应用维护模式配置 */
+export interface AppMaintenance {
+  enabled?: boolean;
+  message?: string;
+}
+
+/** 应用路径路由规则（app_routes 表行） */
+export interface AppRouteRow {
+  id: string;
+  app_id: string;
+  path_prefix: string;
+  upstream_url: string;
+  rewrite_prefix: string | null;
+  priority: number;
+  enabled: boolean;
+  created_at: string;
 }
 
 export interface RuleSetRow {

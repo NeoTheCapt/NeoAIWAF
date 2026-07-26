@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { resolveAuth } from "@/lib/auth/guard";
 
-// 使用 Node.js runtime，以便复用服务端 Supabase 客户端与环境加载逻辑
-export const runtime = "nodejs";
+// Next 16 约定：proxy 恒为 Node.js runtime（无需 route segment config 声明）
 
 // 无需登录即可访问的 API 前缀
 const PUBLIC_API_PREFIXES = [

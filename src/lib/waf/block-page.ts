@@ -1,6 +1,7 @@
 // WAF 拦截页（独立网关与管理后台共用）
 
-export function blockPage(requestId: string, ruleName: string, ruleId: number): string {
+export function blockPage(requestId: string, ruleName: string, ruleId: number | null): string {
+  const ruleLine = ruleId != null ? `<b>#${ruleId} ${ruleName}</b>` : `<b>${ruleName}</b>`;
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -21,7 +22,7 @@ export function blockPage(requestId: string, ruleName: string, ruleId: number): 
   <div class="card">
     <div class="code">403</div>
     <h1>请求已被 Web 应用防火墙拦截</h1>
-    <p>命中防护规则：<b>#${ruleId} ${ruleName}</b></p>
+    <p>命中防护规则：${ruleLine}</p>
     <p>您的请求被识别为潜在攻击行为。如确认为误判，请联系站点安全管理员并提供请求 ID。</p>
     <div class="meta">Request-ID: ${requestId}<br/>Protected by <span class="brand">NeoAIWAF</span></div>
   </div>

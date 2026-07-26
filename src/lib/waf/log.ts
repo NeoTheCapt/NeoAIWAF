@@ -18,6 +18,10 @@ export interface WafLogInput {
   matchedData?: string | null;
   statusCode?: number | null;
   latencyMs?: number | null;
+  /** 按应用日志配置过滤后的请求头（null=未记录） */
+  headers?: Record<string, string> | null;
+  /** 按应用日志配置截断后的请求体（null=未记录） */
+  requestBody?: string | null;
 }
 
 /** 写入日志；日志失败不阻断业务流量，仅输出错误 */
@@ -39,6 +43,8 @@ export async function writeWafLog(input: WafLogInput): Promise<void> {
       matched_data: input.matchedData?.slice(0, 500) ?? null,
       status_code: input.statusCode ?? null,
       latency_ms: input.latencyMs ?? null,
+      headers: input.headers ?? null,
+      request_body: input.requestBody ?? null,
     });
     if (error) {
       console.error(`[waf] 日志写入失败: ${error.message}`);

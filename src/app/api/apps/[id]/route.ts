@@ -5,6 +5,13 @@ import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
 import { triggerGatewayReload } from "@/lib/waf/reload";
 import { serializeApp, validateGatewayConfig } from "../serialize";
+import {
+  normalizeBasicAuth,
+  normalizeHeaderOps as normalizeHeaderOpsInput,
+  normalizeIpAcl,
+  normalizeLogConfig,
+  normalizeMaintenance,
+} from "../access-config";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -73,6 +80,41 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
     }
     const configError = validateGatewayConfig(patch);
     if (configError) return fail(configError);
+    // 访问控制/日志配置归一化（独立字段，不随 allowed 透传）
+    delete patch.log_config;
+    delete patch.ip_acl;
+    delete patch.maintenance;
+    delete patch.header_ops;
+    delete patch.basic_auth;
+    if (body.log_config !== undefined) {
+      const normalized = normalizeLogConfig(body.log_config);
+      if (typeof normalized === "string") return fail(normalized);
+      patch.log_config = normalized;
+    }
+    if (body.ip_acl !== undefined) {
+      const normalized = normalizeIpAcl(body.ip_acl);
+      if (typeof normalized === "string") return fail(normalized);
+      patch.ip_acl = normalized;
+    }
+    if (body.maintenance !== undefined) {
+      patch.maintenance = normalizeMaintenance(body.maintenance);
+    }
+    if (body.header_ops !== undefined) {
+      const normalized = normalizeHeaderOpsInput(body.header_ops);
+      if (typeof normalized === "string") return fail(normalized);
+      patch.header_ops = normalized;
+    }
+    if (body.basic_auth !== undefined) {
+      // 需要当前值以保留未改密码用户的哈希
+      const { data: currentRow } = await getSupabaseClient()
+        .from("protected_apps")
+        .select("basic_auth")
+        .eq("id", id)
+        .maybeSingle();
+      const normalized = await normalizeBasicAuth(body.basic_auth, currentRow?.basic_auth);
+      if (typeof normalized === "string") return fail(normalized);
+      patch.basic_auth = normalized;
+    }
     // 证书/私钥留空表示保持不变
     if (typeof patch.tls_key === "string" && patch.tls_key.trim() === "") delete patch.tls_key;
     if (typeof patch.tls_cert === "string" && patch.tls_cert.trim() === "") delete patch.tls_cert;

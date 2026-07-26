@@ -37,8 +37,19 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import {
+  EMPTY_ACCESS_FORM,
+  accessFormFromApp,
+  accessFormToPayload,
+  AccessRoutesTab,
+  AccessControlTab,
+  AccessHeadersTab,
+  AccessLoggingTab,
+  type AccessFormState,
+} from "./app-access-form";
 
 interface App {
   id: string;
@@ -61,6 +72,11 @@ interface App {
   tls_enabled: boolean;
   tls_cert: string | null;
   has_tls_key: boolean;
+  log_config: { headers: "all" | "none" | "list"; header_list: string[]; log_body: boolean; mask_headers: string[] } | null;
+  basic_auth: { enabled: boolean; realm: string; users: Array<{ username: string }> } | null;
+  ip_acl: { allow: string[]; deny: string[] } | null;
+  maintenance: { enabled: boolean; message: string } | null;
+  header_ops: { request_set: Record<string, string>; response_set: Record<string, string>; request_remove: string[]; response_remove: string[] } | null;
 }
 
 interface RuleSet {
@@ -110,6 +126,7 @@ export default function AppsPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<App | null>(null);
   const [form, setForm] = useState(EMPTY_FORM);
+  const [accessForm, setAccessForm] = useState<AccessFormState>({ ...EMPTY_ACCESS_FORM });
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState<App | null>(null);
   const { t, fmt } = useI18n();
@@ -137,6 +154,7 @@ export default function AppsPage() {
   function openCreate() {
     setEditing(null);
     setForm(EMPTY_FORM);
+    setAccessForm({ ...EMPTY_ACCESS_FORM });
     setDialogOpen(true);
   }
 
@@ -161,7 +179,27 @@ export default function AppsPage() {
       tls_cert: app.tls_cert ?? "",
       tls_key: "",
     });
+    // 访问控制配置回填（Basic Auth 用户仅回显用户名，密码留空表示不变）
+    setAccessForm(accessFormFromApp(app as unknown as Record<string, unknown>));
     setDialogOpen(true);
+    // 路由规则独立加载（GET /api/apps/[id]/routes，data 为数组）
+    void fetch(`/api/apps/${app.id}/routes`, { cache: "no-store" })
+      .then((r) => r.json())
+      .then((json: ApiJson<Array<{ path_prefix: string; upstream_url: string; rewrite_prefix: string | null; priority: number; enabled: boolean }>>) => {
+        if (json.success && Array.isArray(json.data)) {
+          setAccessForm((prev) => ({
+            ...prev,
+            routes: (json.data ?? []).map((r) => ({
+              path_prefix: r.path_prefix,
+              upstream_url: r.upstream_url,
+              rewrite_prefix: r.rewrite_prefix ?? "",
+              priority: r.priority,
+              enabled: r.enabled,
+            })),
+          }));
+        }
+      })
+      .catch(() => undefined);
   }
 
   async function save() {
@@ -171,6 +209,8 @@ export default function AppsPage() {
     }
     setSaving(true);
     try {
+      const accessPayload = accessFormToPayload(accessForm);
+      const { routes: routesPayload, ...accessBody } = accessPayload;
       const payload = {
         name: form.name,
         slug: form.slug,
@@ -189,14 +229,26 @@ export default function AppsPage() {
         tls_enabled: form.tls_enabled,
         tls_cert: form.tls_cert.trim() ? form.tls_cert.trim() + "\n" : null,
         tls_key: form.tls_key,
+        ...accessBody,
       };
       const res = await fetch(editing ? `/api/apps/${editing.id}` : "/api/apps", {
         method: editing ? "PATCH" : "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const json = (await res.json()) as ApiJson<unknown>;
+      const json = (await res.json()) as ApiJson<{ id?: string }>;
       if (!json.success) throw new Error(json.error ?? t.apps.saveFailed);
+      // 保存路由规则（全量替换语义）
+      const appId = editing?.id ?? json.data?.id;
+      if (appId) {
+        const routesRes = await fetch(`/api/apps/${appId}/routes`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ routes: routesPayload }),
+        });
+        const routesJson = (await routesRes.json()) as ApiJson<unknown>;
+        if (!routesJson.success) throw new Error(routesJson.error ?? t.apps.saveFailed);
+      }
       toast.success(editing ? t.apps.updated : t.apps.created);
       setDialogOpen(false);
       load();
@@ -408,13 +460,21 @@ export default function AppsPage() {
 
       {/* 创建/编辑弹窗 */}
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="max-h-[92vh] overflow-y-auto border-border bg-card sm:max-w-[560px]">
+        <DialogContent className="max-h-[92vh] overflow-y-auto border-border bg-card sm:max-w-[680px]">
           <DialogHeader>
             <DialogTitle className="text-[15px]">
               {editing ? fmt(t.apps.dialogEdit, { name: editing.name }) : t.apps.dialogCreate}
             </DialogTitle>
           </DialogHeader>
-          <div className="space-y-4 py-1">
+          <Tabs defaultValue="basic" className="py-1">
+            <TabsList className="grid w-full grid-cols-5 bg-raised">
+              <TabsTrigger value="basic" className="text-[12px]">{t.apps.tabBasic}</TabsTrigger>
+              <TabsTrigger value="routes" className="text-[12px]">{t.apps.tabRoutes}</TabsTrigger>
+              <TabsTrigger value="access" className="text-[12px]">{t.apps.tabAccess}</TabsTrigger>
+              <TabsTrigger value="headers" className="text-[12px]">{t.apps.tabHeaders}</TabsTrigger>
+              <TabsTrigger value="logging" className="text-[12px]">{t.apps.tabLog}</TabsTrigger>
+            </TabsList>
+            <TabsContent value="basic" className="mt-4 space-y-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label className="text-[12px] text-muted-foreground">{t.apps.fieldName}</Label>
@@ -667,7 +727,20 @@ export default function AppsPage() {
                 </>
               )}
             </div>
-          </div>
+            </TabsContent>
+            <TabsContent value="routes" className="mt-4">
+              <AccessRoutesTab state={accessForm} onChange={setAccessForm} t={t} />
+            </TabsContent>
+            <TabsContent value="access" className="mt-4">
+              <AccessControlTab state={accessForm} onChange={setAccessForm} t={t} />
+            </TabsContent>
+            <TabsContent value="headers" className="mt-4">
+              <AccessHeadersTab state={accessForm} onChange={setAccessForm} t={t} />
+            </TabsContent>
+            <TabsContent value="logging" className="mt-4">
+              <AccessLoggingTab state={accessForm} onChange={setAccessForm} t={t} />
+            </TabsContent>
+          </Tabs>
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => setDialogOpen(false)}>
               {t.common.cancel}
