@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { LLMConfigsCard } from "@/components/waf/llm-configs-card";
+import { GeoipCard } from "./geoip-card";
 import { useI18n } from "@/lib/i18n";
 
 interface SettingsState {
@@ -251,6 +252,11 @@ export default function SettingsPage() {
             </div>
           </CardContent>
         </Card>
+      </div>
+
+      {/* GeoIP */}
+      <div>
+        <GeoipCard />
       </div>
     </div>
   );
