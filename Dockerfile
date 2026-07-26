@@ -33,7 +33,7 @@ ENV NODE_ENV=production \
     WAF_DEMO_PORT=5200 \
     WAF_TLS_ENABLED=true
 
-RUN apk add --no-cache openssl libcap \
+RUN apk add --no-cache openssl libcap tar \
   && corepack enable && corepack prepare pnpm@9.15.9 --activate \
   && addgroup -S neoaiwaf && adduser -S neoaiwaf -G neoaiwaf
 
