@@ -80,7 +80,8 @@ const EMPTY_FORM: FormState = {
   base_url: "",
   api_key: "",
   model: "",
-  temperature: "0.5",
+  // 留空 = 继承「AI 助手参数」中的全局默认值；填写则对该模型单独覆盖
+  temperature: "",
   max_tokens: "",
   extra_params: "",
   is_default: false,
@@ -385,6 +386,7 @@ export function LLMConfigsCard() {
                   max="2"
                   value={form.temperature}
                   onChange={(e) => setForm({ ...form, temperature: e.target.value })}
+                  placeholder={t.llm.tempGlobalDefault}
                   className="h-8 border-input bg-raised font-mono text-[12.5px]"
                 />
               </div>
@@ -395,7 +397,7 @@ export function LLMConfigsCard() {
                   min="1"
                   value={form.max_tokens}
                   onChange={(e) => setForm({ ...form, max_tokens: e.target.value })}
-                  placeholder={t.llm.tempDefault}
+                  placeholder={t.llm.tempGlobalDefault}
                   className="h-8 border-input bg-raised font-mono text-[12.5px]"
                 />
               </div>

@@ -22,9 +22,10 @@ export function AiParamsCard({ settings, setSettings, saveKey }: Props) {
   const { t } = useI18n();
   const [saving, setSaving] = useState(false);
 
-  const maxToolRounds = Number(settings.ai_max_tool_rounds ?? 6);
+  // fallback 与 store.ts DEFAULT_SETTINGS 保持一致
+  const maxToolRounds = Number(settings.ai_max_tool_rounds ?? 8);
   const maxTokens = Number(settings.ai_max_tokens ?? 4096);
-  const temperature = Number(settings.ai_temperature ?? 0.7);
+  const temperature = Number(settings.ai_temperature ?? 0.3);
   const contextMessages = Number(settings.ai_context_messages ?? 30);
   const systemPrompt = String(settings.ai_system_prompt ?? "");
 

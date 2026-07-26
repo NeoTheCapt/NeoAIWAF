@@ -27,6 +27,13 @@ export interface ChatMessage {
   content: string;
 }
 
+/**
+ * 生成参数分层语义（优先级从高到低）：
+ * 1. 模型配置 extra_params 中显式设置的同名参数（provider 特有逃生舱）
+ * 2. 模型配置字段（llm_configs.temperature / max_tokens）——针对该模型单独调优
+ * 3. 调用方传入的 ChatParams ——通常是「设置页 → AI 助手参数」中的全局默认值
+ * 即：模型配置留空时回落到全局默认；调用方一般不需要关心模型配置是否存在。
+ */
 export interface ChatParams {
   temperature?: number;
   maxTokens?: number;
@@ -134,7 +141,10 @@ async function openaiRequest(
     ...extra,
   };
   if (supportsCustomTemperature(row.model)) {
-    if (params.temperature !== undefined) body.temperature = params.temperature;
+    // extra_params 显式设置 temperature 时最高优先，不再覆盖
+    if (params.temperature !== undefined && !("temperature" in extra)) {
+      body.temperature = params.temperature;
+    }
   } else {
     // 同时移除 extra_params 中可能配置的 temperature，避免推理模型返回 400。
     delete body.temperature;
@@ -196,15 +206,19 @@ async function anthropicRequest(
 ): Promise<Response> {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   const turns = messages.filter((m) => m.role !== "system");
+  const extra = row.extra_params ?? {};
   const body: Record<string, unknown> = {
     model: row.model ?? "",
     messages: turns,
-    max_tokens: params.maxTokens ?? row.max_tokens ?? 4096,
+    // 分层：模型配置 max_tokens 优先，调用方（全局默认）兜底；extra_params 展开在最后，显式设置最高优先
+    max_tokens: row.max_tokens ?? params.maxTokens ?? 4096,
     stream,
-    ...(row.extra_params ?? {}),
+    ...extra,
   };
   if (system) body.system = system;
-  if (params.temperature !== undefined) body.temperature = params.temperature;
+  if (params.temperature !== undefined && !("temperature" in extra)) {
+    body.temperature = params.temperature;
+  }
   const response = await fetch(openaiUrl(row.base_url ?? "https://api.anthropic.com", "/v1/messages"), {
     method: "POST",
     headers: {
@@ -285,9 +299,10 @@ export async function chatStream(
     const stream = cozeStream(request, messages, params);
     return { stream: wrapStreamWithLogging(stream, "coze-default", modelLabel, messages, startTime), provider: "coze-default", modelLabel };
   }
+  // 分层合并：模型配置字段优先，调用方传入（全局默认）兜底
   const merged: ChatParams = {
-    temperature: params.temperature ?? active.temperature ?? undefined,
-    maxTokens: params.maxTokens ?? active.max_tokens ?? undefined,
+    temperature: active.temperature ?? params.temperature,
+    maxTokens: active.max_tokens ?? params.maxTokens,
   };
   const modelLabel = `${active.name} (${active.model})`;
   const rawStream = active.provider === "anthropic"
@@ -341,9 +356,10 @@ export async function chatInvoke(
     if (!active) {
       result = await cozeInvoke(request, messages, params);
     } else {
+      // 分层合并：模型配置字段优先，调用方传入（全局默认）兜底
       const merged: ChatParams = {
-        temperature: params.temperature ?? active.temperature ?? undefined,
-        maxTokens: params.maxTokens ?? active.max_tokens ?? undefined,
+        temperature: active.temperature ?? params.temperature,
+        maxTokens: active.max_tokens ?? params.maxTokens,
       };
       result = active.provider === "anthropic"
         ? await anthropicInvoke(active, messages, merged)

@@ -98,6 +98,11 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 - **写操作确认流**：写工具不直接执行——发 `confirmation_required` 事件挂起（确认项存内存 Map，重启失效）→ 前端确认卡片 → `POST /api/chat/confirm`（可带 session_id 落库总结）执行 → `change_logs` 记录 before/after 快照 → `triggerGatewayReload` 热生效。
 - **回滚**：`POST /api/changes/[id]/rollback` 按快照反向操作（恢复/重建/删除），原记录标 `rolled_back` 并新增一条 rollback 记录。
 - **LLM 配置**：`llm_configs` 表多 provider（coze-default/openai-compatible/anthropic），`provider.ts` 的 `resolveActiveConfig()` 取 is_default+enabled 配置（带缓存，`invalidateLLMConfigCache` 失效）；api_key 返回时脱敏（api_key_masked/has_api_key）。设置页卡片管理 + 连接测试。
+- **AI 参数边界（全局 + 模型分层）**：
+  - **连接参数**（仅模型配置）：provider/base_url/api_key/model。
+  - **编排参数**（仅全局 `waf_settings`，与模型无关）：`ai_max_tool_rounds`(8)/`ai_context_messages`(30)/`ai_system_prompt`（空=内置）。
+  - **生成参数分层**（优先级高→低）：模型配置 `extra_params` 同名参数 > 模型配置 `temperature`/`max_tokens`（留空继承）> 全局 `ai_temperature`(0.3)/`ai_max_tokens`(4096)。合并在 `provider.ts` 的 `chatInvoke`/`chatStream`（`active.x ?? params.x`），orchestrator 与 audit/generate-rule 均走 provider 层，无绕过。
+  - 所有 AI 功能（chat 编排、规则生成、审计）统一走 `provider.ts`，自动获得多 provider + logAiCall 日志；任务级温度偏好（generate-rule 0.4 / audit 0.3）仅作调用方兜底传入。
 - **审计合并**：审计报告生成已并入 chat prompt 模板（前端模板按钮/`/chat?prompt=` 自动发送），`save_audit_report` 写工具落库；`/api/ai/audit` 旧流式路由保留兼容。
 
 ## 系统级日志
