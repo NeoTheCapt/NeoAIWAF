@@ -29,8 +29,17 @@ let dbFileSize: number = 0;
 let dbSource: string = "none"; // env | upload | download | none
 let dbPath: string = getGeoIpDbPath();
 
-/** 初始化/重新加载 GeoIP 数据库（异步） */
-export async function reloadGeoIpDb(): Promise<{ loaded: boolean; source: string; path: string; error?: string }> {
+/** 初始化/重新加载 GeoIP 数据库（异步，带竞态保护） */
+let loadingPromise: Promise<{ loaded: boolean; source: string; path: string; error?: string }> | null = null;
+
+export function reloadGeoIpDb(): Promise<{ loaded: boolean; source: string; path: string; error?: string }> {
+  // 防止并发调用导致重复加载
+  if (loadingPromise) return loadingPromise;
+  loadingPromise = doReload().finally(() => { loadingPromise = null; });
+  return loadingPromise;
+}
+
+async function doReload(): Promise<{ loaded: boolean; source: string; path: string; error?: string }> {
   dbPath = getGeoIpDbPath();
   try {
     if (!existsSync(dbPath)) {
@@ -41,7 +50,8 @@ export async function reloadGeoIpDb(): Promise<{ loaded: boolean; source: string
       return { loaded: false, source: "none", path: dbPath };
     }
     // 异步打开 mmdb 文件
-    reader = await maxmind.open<CityResponse>(dbPath);
+    const newReader = await maxmind.open<CityResponse>(dbPath);
+    reader = newReader;
     dbLoadedAt = new Date();
     const stat = statSync(dbPath);
     dbFileSize = stat.size;
@@ -108,8 +118,28 @@ export function getGeoIpStatus(): {
   };
 }
 
+/** MaxMind .mmdb 文件魔数校验（前 4 字节） */
+const MMDB_MAGIC = Buffer.from([0x4d, 0x4d, 0x44, 0x42]); // "MMDB"
+
 /** 保存上传的数据库文件并重载 */
 export async function saveUploadedDb(buffer: Buffer): Promise<{ loaded: boolean; error?: string }> {
+  // 文件大小限制：200MB
+  const MAX_DB_SIZE = 200 * 1024 * 1024;
+  if (buffer.length > MAX_DB_SIZE) {
+    return { loaded: false, error: `文件超过 200MB 限制（当前 ${(buffer.length / 1024 / 1024).toFixed(1)}MB）` };
+  }
+  if (buffer.length < 100) {
+    return { loaded: false, error: "文件过小，不是有效的 MaxMind 数据库" };
+  }
+  // 校验 MMDB 文件格式（magic bytes 或 metadata marker）
+  // GeoLite2 .mmdb 文件的二进制标记在文件末尾包含 \xab\xcd\xef MaxMind.com
+  const tail = buffer.subarray(Math.max(0, buffer.length - 32));
+  const hasMarker = tail.includes("MaxMind.com") || tail.includes("\xab\xcd\xef");
+  const hasMagic = buffer.subarray(0, 4).equals(MMDB_MAGIC);
+  if (!hasMarker && !hasMagic) {
+    return { loaded: false, error: "文件格式不正确，请上传有效的 MaxMind .mmdb 数据库文件" };
+  }
+
   const path = getGeoIpDbPath();
   try {
     const dir = getGeoIpDir();

@@ -31,7 +31,11 @@ export function buildLogQuery(sp: URLSearchParams) {
   if (ip) query = query.eq("client_ip", ip);
   if (verdict === "unmarked") query = query.is("verdict", null);
   else if (verdict) query = query.eq("verdict", verdict);
-  if (q) query = query.ilike("uri", `%${q}%`);
+  if (q) {
+    // 转义 LIKE 特殊字符，防止注入
+    const escaped = q.replace(/[%_\\]/g, (ch) => `\\${ch}`);
+    query = query.ilike("uri", `%${escaped}%`);
+  }
   if (from) query = query.gte("created_at", new Date(from).toISOString());
   if (to) query = query.lte("created_at", new Date(to).toISOString());
 

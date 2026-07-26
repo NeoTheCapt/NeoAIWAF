@@ -16,7 +16,7 @@ interface CachedAuth {
 
 // token → 身份 内存缓存（15s），避免每个 API 请求都打两次 Supabase
 const authCache = new Map<string, CachedAuth>();
-const AUTH_CACHE_TTL_MS = 15_000;
+const AUTH_CACHE_TTL_MS = 5_000;
 
 /** 从 x-session 头解析登录身份；未登录/被禁用返回 null */
 export async function resolveAuth(request: NextRequest): Promise<AuthContext | null> {

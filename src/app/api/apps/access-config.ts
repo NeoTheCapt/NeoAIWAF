@@ -41,7 +41,7 @@ export async function normalizeBasicAuth(
     const password = typeof item.password === "string" ? item.password : "";
     if (password) {
       if (password.length < 6) return `用户 ${username} 的密码至少 6 位`;
-      const passwordHash = await bcrypt.hash(password, 10);
+      const passwordHash = await bcrypt.hash(password, 12);
       users.push({ username, password_hash: passwordHash });
       continue;
     }

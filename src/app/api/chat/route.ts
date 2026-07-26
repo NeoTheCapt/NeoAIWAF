@@ -6,6 +6,7 @@
 import { NextRequest } from "next/server";
 import type { ChatMessage } from "@/lib/llm/provider";
 import { encodeEvent, runOrchestration, type ChatEvent } from "@/lib/ai/orchestrator";
+import { resolveAuth } from "@/lib/auth/guard";
 import {
   appendMessage,
   cleanupExpiredSessions,
@@ -19,6 +20,10 @@ export const dynamic = "force-dynamic";
 
 export async function POST(request: NextRequest) {
   try {
+    // 获取当前用户身份（用于绑定确认操作）
+    const authCtx = await resolveAuth(request);
+    const userId = authCtx?.userId ?? "";
+
     const body = (await request.json()) as {
       session_id?: string;
       message?: string;
@@ -63,7 +68,7 @@ export async function POST(request: NextRequest) {
         let assistantText = "";
         try {
           emit({ type: "session", session_id: sid });
-          for await (const event of runOrchestration(request, history)) {
+          for await (const event of runOrchestration(request, history, userId)) {
             if (event.type === "delta") assistantText += event.content;
             emit(event);
           }
