@@ -4,6 +4,7 @@
 
 location / {
     set $waf_upstream   "";
+    set $waf_upstream_host "";
     set $waf_request_id "";
 
     access_by_lua_file /etc/nginx/lua/waf_access.lua;
@@ -33,7 +34,7 @@ location / {
     proxy_http_version 1.1;
 
     # 代理请求头（变量形式 proxy_pass 不会继承外层 proxy_set_header，须逐一显式设置）
-    proxy_set_header Host $proxy_host;
+    proxy_set_header Host $waf_upstream_host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
@@ -45,9 +46,9 @@ location / {
     proxy_set_header Connection $connection_upgrade;
 
     proxy_connect_timeout 10s;
-    proxy_read_timeout    60s;
-    proxy_send_timeout    60s;
-    proxy_buffering       on;
+    proxy_read_timeout    3600s;
+    proxy_send_timeout    3600s;
+    proxy_buffering       off;
 
     # 上游异常兜底
     error_page 502 504 = @waf_bad_gateway;

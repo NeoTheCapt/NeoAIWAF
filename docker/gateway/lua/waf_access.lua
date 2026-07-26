@@ -144,3 +144,4 @@ if resp_set or resp_remove then
 end
 
 ngx.var.waf_upstream = decision.upstream_url
+ngx.var.waf_upstream_host = decision.upstream_host or ngx.var.host

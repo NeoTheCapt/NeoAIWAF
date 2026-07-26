@@ -105,13 +105,17 @@ function getSupabaseClient(token?: string): SupabaseClient {
   if (token) {
     globalOptions.headers = { Authorization: `Bearer ${token}` };
   }
-  try {
-    const buffer = getReportBuffer();
-    if (buffer) {
-      globalOptions.fetch = createWrappedFetch(buffer, 'supabase');
+  // Coze telemetry is optional for self-hosted deployments. Avoid creating a
+  // reporter that logs one warning for every dropped batch when unconfigured.
+  if (process.env.COZE_INTEGRATION_BASE_URL && process.env.COZE_WORKLOAD_IDENTITY_API_KEY) {
+    try {
+      const buffer = getReportBuffer();
+      if (buffer) {
+        globalOptions.fetch = createWrappedFetch(buffer, 'supabase');
+      }
+    } catch {
+      // Reporting setup failure must not block database access.
     }
-  } catch {
-    // Silent — reporting setup failure should not block client creation
   }
 
   return createClient(url, key, {

@@ -38,7 +38,8 @@ RUN apk add --no-cache openssl libcap \
   && addgroup -S neoaiwaf && adduser -S neoaiwaf -G neoaiwaf
 
 COPY package.json pnpm-lock.yaml ./
-RUN pnpm install --frozen-lockfile --prod
+# next.config.ts is loaded by the custom production server at runtime.
+RUN pnpm install --frozen-lockfile --prod=false
 
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/dist ./dist

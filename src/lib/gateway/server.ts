@@ -693,6 +693,7 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
     decision: matches.length > 0 ? "detect" : "allow",
     request_id: requestId,
     upstream_url: resolveInspectUpstream(upstreamBase, requestUri),
+    upstream_host: resolveUpstreamHost(app, hostHeader, new URL(upstreamBase).host),
     request_headers_set: app.header_ops?.request_set ?? {},
     request_headers_remove: app.header_ops?.request_remove ?? [],
     response_headers_set: app.header_ops?.response_set ?? {},
