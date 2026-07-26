@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useCallback, Suspense } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
-import { Download, Search, ChevronLeft, ChevronRight, Bot, ShieldAlert, ShieldX, ShieldCheck, Columns3 } from "lucide-react";
+import { Download, Search, ChevronLeft, ChevronRight, Bot, ShieldAlert, ShieldX, ShieldCheck, Columns3, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/waf/page-header";
 import { SeverityBadge, ActionBadge, categoryLabel } from "@/components/waf/badges";
@@ -59,6 +59,7 @@ interface LogItem {
   app_slug: string | null;
   headers: Record<string, string> | null;
   request_body: string | null;
+  geoip: { country_code: string; country_name: string; city_name?: string } | null;
 }
 
 interface AppOption {
@@ -74,6 +75,7 @@ const LOG_COLUMN_KEYS = [
   "action",
   "severity",
   "ip",
+  "geoip",
   "request",
   "rule",
   "verdict",
@@ -88,6 +90,7 @@ const DEFAULT_VISIBLE_COLUMNS: LogColumnKey[] = [
   "action",
   "severity",
   "ip",
+  "geoip",
   "request",
   "rule",
   "verdict",
@@ -170,6 +173,7 @@ function LogsPageInner() {
       action: t.logs.tableAction,
       severity: t.logs.tableSeverity,
       ip: t.logs.tableIp,
+      geoip: t.logs.colGeoip,
       request: t.logs.tableRequest,
       rule: t.logs.tableRule,
       verdict: t.logs.tableVerdict,
@@ -294,6 +298,16 @@ function LogsPageInner() {
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => load()}
+          disabled={items === null}
+          className="border-border bg-transparent text-muted-foreground hover:text-foreground"
+        >
+          <RefreshCw className={`mr-1 h-3.5 w-3.5 ${items === null ? "animate-spin" : ""}`} />
+          {t.logs.refresh}
+        </Button>
         <Button
           variant="outline"
           size="sm"
@@ -445,6 +459,7 @@ function LogsPageInner() {
                     {show("action") && <th>{t.logs.tableAction}</th>}
                     {show("severity") && <th>{t.logs.tableSeverity}</th>}
                     {show("ip") && <th>{t.logs.tableIp}</th>}
+                    {show("geoip") && <th>{t.logs.colGeoip}</th>}
                     {show("request") && <th>{t.logs.tableRequest}</th>}
                     {show("rule") && <th>{t.logs.tableRule}</th>}
                     {show("verdict") && <th>{t.logs.tableVerdict}</th>}
@@ -488,6 +503,17 @@ function LogsPageInner() {
                         </td>
                       )}
                       {show("ip") && <td className="font-mono text-[12px]">{log.client_ip ?? "-"}</td>}
+                      {show("geoip") && (
+                        <td className="text-[12px] text-muted-foreground">
+                          {log.geoip ? (
+                            <span title={`${log.geoip.country_name}${log.geoip.city_name ? " / " + log.geoip.city_name : ""}`}>
+                              {log.geoip.country_code}
+                            </span>
+                          ) : (
+                            "-"
+                          )}
+                        </td>
+                      )}
                       {show("request") && (
                         <td className="max-w-[260px] truncate font-mono text-[12px]">
                           <span className="text-foreground">{log.method}</span>{" "}
@@ -588,6 +614,15 @@ function LogsPageInner() {
               <DetailRow label={t.logs.rowTime} value={formatTime(detail.created_at)} mono />
               <DetailRow label={t.logs.rowApp} value={detail.app_name ?? detail.app_slug ?? "-"} />
               <DetailRow label={t.logs.rowIp} value={detail.client_ip ?? "-"} mono />
+              <DetailRow
+                label={t.logs.colGeoip}
+                value={
+                  detail.geoip
+                    ? `${detail.geoip.country_code} · ${detail.geoip.country_name}${detail.geoip.city_name ? " / " + detail.geoip.city_name : ""}`
+                    : "-"
+                }
+                mono
+              />
               <DetailRow label={t.logs.rowRequest} value={`${detail.method} ${detail.uri}`} mono />
               <DetailRow label={t.logs.rowUa} value={detail.user_agent ?? "-"} mono />
               <DetailRow

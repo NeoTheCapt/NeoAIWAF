@@ -13,6 +13,15 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 
+/** GeoIP 解析结果 */
+export interface GeoIpInfo {
+  country_code: string;
+  country_name: string;
+  city_name?: string;
+  latitude?: number;
+  longitude?: number;
+}
+
 export const healthCheck = pgTable("health_check", {
   id: serial().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).defaultNow(),
@@ -190,6 +199,8 @@ export const wafLogs = pgTable(
     headers: jsonb("headers").$type<Record<string, string>>(),
     /** 请求体记录（log_config.log_body=true 时，截断 4KB） */
     requestBody: text("request_body"),
+    /** GeoIP 解析结果（country_code/country_name/city_name/latitude/longitude） */
+    geoip: jsonb("geoip").$type<GeoIpInfo | null>(),
     // 人工/AI 研判标记：false_positive 误报 | confirmed 确认攻击 | missed 漏报
     verdict: varchar("verdict", { length: 24 }),
     verdictNote: text("verdict_note"),

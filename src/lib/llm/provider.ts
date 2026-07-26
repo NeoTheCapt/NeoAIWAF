@@ -102,20 +102,43 @@ function openaiUrl(baseUrl: string, path: string): string {
   return `${base}${path}`;
 }
 
+/**
+ * 判断模型是否要求使用 max_completion_tokens 而非 max_tokens。
+ * OpenAI o1/o3/o4 系列推理模型以及部分新模型不接受 max_tokens 参数，
+ * 传入会报 400: Unsupported parameter: 'max_tokens'。
+ */
+function needsMaxCompletionTokens(model: string | null): boolean {
+  if (!model) return false;
+  const m = model.toLowerCase();
+  // o1/o3/o4 系列推理模型
+  if (/^o[134]\b/.test(m)) return true;
+  return false;
+}
+
 async function openaiRequest(
   row: LLMConfigRow,
   messages: ChatMessage[],
   params: ChatParams,
   stream: boolean
 ): Promise<Response> {
+  const extra = row.extra_params ?? {};
   const body: Record<string, unknown> = {
     model: row.model ?? "",
     messages,
     stream,
-    ...(row.extra_params ?? {}),
+    ...extra,
   };
   if (params.temperature !== undefined) body.temperature = params.temperature;
-  if (params.maxTokens !== undefined) body.max_tokens = params.maxTokens;
+  // 如果 extra_params 已显式设置了 max_completion_tokens 或 max_tokens，则不重复设置
+  const hasManualTokenParam =
+    "max_completion_tokens" in extra || "max_tokens" in extra;
+  if (params.maxTokens !== undefined && !hasManualTokenParam) {
+    if (needsMaxCompletionTokens(row.model)) {
+      body.max_completion_tokens = params.maxTokens;
+    } else {
+      body.max_tokens = params.maxTokens;
+    }
+  }
   const response = await fetch(openaiUrl(row.base_url ?? "", "/chat/completions"), {
     method: "POST",
     headers: {

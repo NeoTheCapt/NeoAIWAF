@@ -33,6 +33,7 @@ import {
 } from "@/lib/waf/store";
 import { buildArgs, evaluateRequest } from "@/lib/waf/engine";
 import { writeWafLog } from "@/lib/waf/log";
+import { lookupGeoIp, getGeoIpStatus } from "@/lib/waf/geoip";
 import { blockPage } from "@/lib/waf/block-page";
 import type { ProtectedApp, RuleMatch, WafRequestContext } from "@/lib/waf/types";
 
@@ -322,9 +323,12 @@ function logFieldsFor(
   app: ProtectedApp,
   headers: Record<string, string>,
   bodyText: string,
-): { headers: Record<string, string> | null; requestBody: string | null } {
+  clientIp: string,
+): { headers: Record<string, string> | null; requestBody: string | null; geoip: ReturnType<typeof lookupGeoIp> } {
   const fields = applyLogConfig(app.log_config, headers, bodyText);
-  return { headers: fields.headers, requestBody: fields.body };
+  const status = getGeoIpStatus();
+  const geoip = status.loaded ? lookupGeoIp(clientIp) : null;
+  return { headers: fields.headers, requestBody: fields.body, geoip };
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -402,6 +406,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       latencyMs: Date.now() - startedAt,
       headers: logFields.headers,
       requestBody: logFields.body,
+      geoip: getGeoIpStatus().loaded ? lookupGeoIp(clientIp) : null,
     });
     sendHtml(res, aclDeny.status, aclDeny.body, {
       "x-waf-request-id": requestId,
@@ -438,7 +443,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       matchedData,
       statusCode: blockStatus,
       latencyMs: Date.now() - startedAt,
-      ...logFieldsFor(app, headers, bodyText),
+      ...logFieldsFor(app, headers, bodyText, clientIp),
     });
     sendHtml(res, blockStatus, blockPage(requestId, firstMatch?.msg ?? "未知规则", firstMatch?.ruleId ?? 0), {
       "x-waf-request-id": requestId,
@@ -487,7 +492,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       statusCode: 502,
       latencyMs: Date.now() - startedAt,
       matchedData: `upstream_error: ${err instanceof Error ? err.message : String(err)}`,
-      ...logFieldsFor(app, headers, bodyText),
+      ...logFieldsFor(app, headers, bodyText, clientIp),
     });
     sendJson(res, 502, { error: "上游应用连接失败 (Bad Gateway)" });
     return;
@@ -509,7 +514,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     matchedData,
     statusCode: upstreamResponse.status,
     latencyMs: Date.now() - startedAt,
-    ...logFieldsFor(app, headers, bodyText),
+    ...logFieldsFor(app, headers, bodyText, clientIp),
   });
 
   // ---- 透传响应（流式） ----
@@ -621,7 +626,7 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
       severity: null,
       statusCode: aclDenied.status,
       latencyMs: Date.now() - startedAt,
-      ...logFieldsFor(app, headers, ""),
+      ...logFieldsFor(app, headers, "", clientIp),
     });
     sendJson(res, 200, {
       decision: "block",
@@ -660,7 +665,7 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
     severity: firstMatch?.severity ?? null,
     matchedData,
     latencyMs,
-    ...logFieldsFor(app, headers, bodyText),
+    ...logFieldsFor(app, headers, bodyText, clientIp),
   };
 
   // ---- 拦截（防护模式命中） ----
@@ -693,6 +698,7 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
     decision: matches.length > 0 ? "detect" : "allow",
     request_id: requestId,
     upstream_url: resolveInspectUpstream(upstreamBase, requestUri),
+    upstream_host: resolveUpstreamHost(app, hostHeader, new URL(upstreamBase).host),
     request_headers_set: app.header_ops?.request_set ?? {},
     request_headers_remove: app.header_ops?.request_remove ?? [],
     response_headers_set: app.header_ops?.response_set ?? {},

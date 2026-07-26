@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 export function buildLogQuery(sp: URLSearchParams) {
   const client = getSupabaseClient();
   let query = client.from("waf_logs").select(
-    "id, app_id, request_id, client_ip, method, uri, user_agent, action, matched_rule_id, matched_rule_name, category, severity, matched_data, status_code, latency_ms, verdict, verdict_note, headers, request_body, created_at",
+    "id, app_id, request_id, client_ip, method, uri, user_agent, action, matched_rule_id, matched_rule_name, category, severity, matched_data, status_code, latency_ms, verdict, verdict_note, headers, request_body, geoip, created_at",
     { count: "exact" }
   );
 
