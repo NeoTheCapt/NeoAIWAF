@@ -36,17 +36,73 @@
 - 多 provider：内置默认 / OpenAI 兼容 / Anthropic，支持 base_url、API Key（脱敏存储展示）、model、temperature、max_tokens、top_p、扩展 JSON 参数
 - 多配置管理、默认切换、启用开关、连接测试
 
+### 应用级访问控制
+
+- **维护模式**：一键开启维护页（503），支持自定义提示内容
+- **IP 访问控制**：IPv4/IPv6 CIDR 黑白名单，支持 allow（白名单语义）/ deny（优先匹配）
+- **Basic Auth**：bcrypt 哈希存储，支持多账号
+- **路径路由**：最长前缀段边界匹配 + `rewrite_prefix` 路径重写，按优先级分发到不同上游
+- **Header 改写**：请求/响应头 set/remove，高危 header 黑名单防护
+- **日志记录配置**：headers 记录模式（all/none/list）、敏感头遮罩、请求体截断记录
+
+### GeoIP 地理位置
+
+- 集成 MaxMind GeoLite2 City 数据库，日志自动解析客户端 IP 地理位置
+- 支持手动上传 `.mmdb` 文件或使用 License Key 自动下载更新
+- 日志中心可配置 GeoIP 列显示
+
 ### 界面与体验
 
 - 暗色 SOC 指挥舱风格（Dark-Only），信息密度优先
-- **多语言**：简体中文 / English，设置页一键切换，本地持久化
+- **多语言**：简体中文 / English，侧边导航栏顶部一键切换，本地持久化
 - **移动端适配**：抽屉式导航 + 表格横向滚动 + 表单单列布局
+- **日志中心**：10 列可配置显隐（localStorage 持久化）、行内研判标记、详情抽屉、刷新按钮
 
 ### 生产部署
 
 - **compose 高性能模式（推荐）**：OpenResty（nginx+Lua）为唯一流量入口 80/443，access 阶段同步调用检测端点 `/__waf/inspect`，放行流量直连上游不经 Node 转发
 - **all-in-one 单容器**：Node 网关直开 80/443，自带 HTTPS（证书缺失时自动生成自签名）
 - 非 root 运行、fail-close 接入层、健康检查 `GET /__waf/health`
+
+---
+
+## 模块截图
+
+### 安全态势（仪表盘）
+
+![安全态势](docs/screenshots/dashboard.png)
+
+### 应用接入
+
+![应用接入](docs/screenshots/apps.png)
+
+### 规则管理
+
+![规则管理](docs/screenshots/rules.png)
+
+### 日志中心
+
+![日志中心](docs/screenshots/logs.png)
+
+### AI 安全助手
+
+![AI 安全助手](docs/screenshots/chat.png)
+
+### AI 审计
+
+![AI 审计](docs/screenshots/audit.png)
+
+### 系统设置
+
+![系统设置](docs/screenshots/settings.png)
+
+### 用户管理
+
+![用户管理](docs/screenshots/users.png)
+
+### 安全日志
+
+![安全日志](docs/screenshots/security-logs.png)
 
 ---
 

@@ -432,9 +432,10 @@ export function executeOperator(
           if (!Number.isNaN(b)) allowed.add(b);
         }
       }
-      for (let i = 0; i < value.length; i++) {
-        const code = value.charCodeAt(i);
-        if (code > 255 || !allowed.has(code)) {
+      // ModSecurity 校验的是原始请求字节；JavaScript charCodeAt 返回 UTF-16
+      // code unit，会把正常的中文等非 ASCII 字符误判为 >255。
+      for (const code of Buffer.from(value, "utf8")) {
+        if (!allowed.has(code)) {
           return { matched: true, matchedValue: value.slice(0, 120) };
         }
       }
