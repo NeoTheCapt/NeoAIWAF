@@ -4,6 +4,7 @@
 import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { createLLMClient } from "@/lib/llm";
+import { logAiCall } from "@/lib/system-log";
 
 export type LLMProvider = "coze-default" | "openai-compatible" | "anthropic";
 
@@ -264,6 +265,12 @@ async function cozeInvoke(request: NextRequest, messages: ChatMessage[], params:
   return result.content?.toString() ?? "";
 }
 
+// ---- AI 调用日志辅助 ----
+
+function summarizeMessages(messages: ChatMessage[]): string {
+  return messages.map((m) => `[${m.role}] ${m.content.slice(0, 500)}`).join("\n").slice(0, 2000);
+}
+
 // ---- 统一入口 ----
 
 export async function chatStream(
@@ -272,17 +279,52 @@ export async function chatStream(
   params: ChatParams = {}
 ): Promise<{ stream: AsyncGenerator<string>; provider: LLMProvider; modelLabel: string }> {
   const active = await resolveActiveConfig();
+  const startTime = Date.now();
   if (!active) {
-    return { stream: cozeStream(request, messages, params), provider: "coze-default", modelLabel: "平台内置模型" };
+    const modelLabel = "平台内置模型";
+    const stream = cozeStream(request, messages, params);
+    return { stream: wrapStreamWithLogging(stream, "coze-default", modelLabel, messages, startTime), provider: "coze-default", modelLabel };
   }
   const merged: ChatParams = {
     temperature: params.temperature ?? active.temperature ?? undefined,
     maxTokens: params.maxTokens ?? active.max_tokens ?? undefined,
   };
-  if (active.provider === "anthropic") {
-    return { stream: anthropicStream(active, messages, merged), provider: active.provider, modelLabel: `${active.name} (${active.model})` };
+  const modelLabel = `${active.name} (${active.model})`;
+  const rawStream = active.provider === "anthropic"
+    ? anthropicStream(active, messages, merged)
+    : openaiStream(active, messages, merged);
+  return { stream: wrapStreamWithLogging(rawStream, active.provider, modelLabel, messages, startTime), provider: active.provider, modelLabel };
+}
+
+/** 包装流式输出，在流结束后记录 AI 调用日志 */
+async function* wrapStreamWithLogging(
+  stream: AsyncGenerator<string>,
+  provider: LLMProvider,
+  modelLabel: string,
+  messages: ChatMessage[],
+  startTime: number
+): AsyncGenerator<string> {
+  let fullResponse = "";
+  let error: string | undefined;
+  try {
+    for await (const chunk of stream) {
+      fullResponse += chunk;
+      yield chunk;
+    }
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+    throw err;
+  } finally {
+    logAiCall({
+      provider,
+      model: modelLabel,
+      messages,
+      response: error ? undefined : fullResponse.slice(0, 2000),
+      latencyMs: Date.now() - startTime,
+      error,
+      stream: true,
+    });
   }
-  return { stream: openaiStream(active, messages, merged), provider: active.provider, modelLabel: `${active.name} (${active.model})` };
 }
 
 export async function chatInvoke(
@@ -291,13 +333,42 @@ export async function chatInvoke(
   params: ChatParams = {}
 ): Promise<string> {
   const active = await resolveActiveConfig();
-  if (!active) return cozeInvoke(request, messages, params);
-  const merged: ChatParams = {
-    temperature: params.temperature ?? active.temperature ?? undefined,
-    maxTokens: params.maxTokens ?? active.max_tokens ?? undefined,
-  };
-  if (active.provider === "anthropic") return anthropicInvoke(active, messages, merged);
-  return openaiInvoke(active, messages, merged);
+  const startTime = Date.now();
+  const modelLabel = active ? `${active.name} (${active.model})` : "平台内置模型";
+  const provider: LLMProvider = active?.provider ?? "coze-default";
+  try {
+    let result: string;
+    if (!active) {
+      result = await cozeInvoke(request, messages, params);
+    } else {
+      const merged: ChatParams = {
+        temperature: params.temperature ?? active.temperature ?? undefined,
+        maxTokens: params.maxTokens ?? active.max_tokens ?? undefined,
+      };
+      result = active.provider === "anthropic"
+        ? await anthropicInvoke(active, messages, merged)
+        : await openaiInvoke(active, messages, merged);
+    }
+    logAiCall({
+      provider,
+      model: modelLabel,
+      messages,
+      response: result.slice(0, 2000),
+      latencyMs: Date.now() - startTime,
+      stream: false,
+    });
+    return result;
+  } catch (err) {
+    logAiCall({
+      provider,
+      model: modelLabel,
+      messages,
+      latencyMs: Date.now() - startTime,
+      error: err instanceof Error ? err.message : String(err),
+      stream: false,
+    });
+    throw err;
+  }
 }
 
 /** 连通性测试：最小化 invoke */

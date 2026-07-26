@@ -12,6 +12,7 @@ import {
   prepareWriteTool,
   type PreparedWrite,
 } from "@/lib/ai/tools";
+import { sysLog } from "@/lib/system-log";
 
 // ---------------- SSE 事件 ----------------
 
@@ -201,6 +202,9 @@ export async function* runOrchestration(
       yield { type: "tool", name: call.tool, status: "running" };
       const result = await executeReadTool(call.tool, call.args);
       yield { type: "tool", name: call.tool, status: result.ok ? "done" : "error" };
+      void sysLog.info("ai", `AI 读工具 ${call.tool} ${result.ok ? "成功" : "失败"}`, {
+        tool: call.tool, ok: result.ok, error: result.ok ? undefined : result.error,
+      });
       messages.push({ role: "assistant", content: assistantText });
       messages.push({
         role: "user",
@@ -276,6 +280,9 @@ export async function* resumeAfterConfirmation(
   }
   yield { type: "tool", name: pending.prepared.tool, status: "done" };
   yield { type: "change_applied", change_id: applyResult.changeId, summary: pending.prepared.summary };
+  void sysLog.info("ai", `AI 写工具 ${pending.prepared.tool} 已执行（变更 ${applyResult.changeId}）`, {
+    tool: pending.prepared.tool, changeId: applyResult.changeId, userId: pending.userId,
+  });
 
   messages.push({
     role: "user",
