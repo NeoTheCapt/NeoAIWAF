@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useCallback, Suspense } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
-import { Download, Search, ChevronLeft, ChevronRight, Bot, ShieldAlert, ShieldX, ShieldCheck } from "lucide-react";
+import { Download, Search, ChevronLeft, ChevronRight, Bot, ShieldAlert, ShieldX, ShieldCheck, Columns3 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/waf/page-header";
 import { SeverityBadge, ActionBadge, categoryLabel } from "@/components/waf/badges";
@@ -26,6 +26,14 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatTime } from "@/lib/format";
 import { downloadFile } from "@/lib/download";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { useI18n } from "@/lib/i18n";
 
 interface LogItem {
@@ -47,6 +55,10 @@ interface LogItem {
   verdict: string | null;
   verdict_note: string | null;
   created_at: string;
+  app_name: string | null;
+  app_slug: string | null;
+  headers: Record<string, string> | null;
+  request_body: string | null;
 }
 
 interface AppOption {
@@ -54,6 +66,32 @@ interface AppOption {
   name: string;
   slug: string;
 }
+
+/** 可配置列定义（key 必须保持稳定，用于 localStorage 持久化） */
+const LOG_COLUMN_KEYS = [
+  "time",
+  "app",
+  "action",
+  "severity",
+  "ip",
+  "request",
+  "rule",
+  "verdict",
+  "status",
+  "latency",
+] as const;
+type LogColumnKey = (typeof LOG_COLUMN_KEYS)[number];
+const LOG_COLUMNS_STORAGE_KEY = "neoaiwaf-log-cols";
+const DEFAULT_VISIBLE_COLUMNS: LogColumnKey[] = [
+  "time",
+  "app",
+  "action",
+  "severity",
+  "ip",
+  "request",
+  "rule",
+  "verdict",
+];
 
 interface ApiJson<T> {
   success: boolean;
@@ -94,6 +132,52 @@ function LogsPageInner() {
     verdict: "",
   });
   const pageSize = 20;
+  const [visibleCols, setVisibleCols] = useState<LogColumnKey[]>(DEFAULT_VISIBLE_COLUMNS);
+
+  // 挂载后从 localStorage 恢复列配置（避免 hydration 不一致）
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(LOG_COLUMNS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as string[];
+      const valid = parsed.filter((k): k is LogColumnKey =>
+        (LOG_COLUMN_KEYS as readonly string[]).includes(k)
+      );
+      if (valid.length > 0) setVisibleCols(valid);
+    } catch {
+      /* 忽略损坏的本地配置 */
+    }
+  }, []);
+
+  const toggleCol = (key: LogColumnKey) => {
+    setVisibleCols((prev) => {
+      const next = prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key];
+      if (next.length === 0) return prev; // 至少保留一列
+      try {
+        localStorage.setItem(LOG_COLUMNS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  };
+  const show = (key: LogColumnKey) => visibleCols.includes(key);
+
+  const colLabel = (key: LogColumnKey): string => {
+    const m: Record<LogColumnKey, string> = {
+      time: t.logs.tableTime,
+      app: t.logs.tableApp,
+      action: t.logs.tableAction,
+      severity: t.logs.tableSeverity,
+      ip: t.logs.tableIp,
+      request: t.logs.tableRequest,
+      rule: t.logs.tableRule,
+      verdict: t.logs.tableVerdict,
+      status: t.logs.tableStatusCode,
+      latency: t.logs.tableLatency,
+    };
+    return m[key];
+  };
 
   const load = useCallback(async () => {
     setItems(null);
@@ -181,6 +265,35 @@ function LogsPageInner() {
         title={t.logs.title}
         description={t.logs.description}
       >
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="outline"
+              size="sm"
+              className="border-border bg-transparent text-muted-foreground hover:text-foreground"
+            >
+              <Columns3 className="mr-1 h-3.5 w-3.5" />
+              {t.logs.colSettings}
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-44 border-border bg-card">
+            <DropdownMenuLabel className="text-[11px] uppercase tracking-wider text-muted-foreground">
+              {t.logs.colSettingsHint}
+            </DropdownMenuLabel>
+            <DropdownMenuSeparator className="bg-border" />
+            {LOG_COLUMN_KEYS.map((key) => (
+              <DropdownMenuCheckboxItem
+                key={key}
+                checked={visibleCols.includes(key)}
+                onCheckedChange={() => toggleCol(key)}
+                onSelect={(e) => e.preventDefault()}
+                className="text-[12.5px]"
+              >
+                {colLabel(key)}
+              </DropdownMenuCheckboxItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
         <Button
           variant="outline"
           size="sm"
@@ -326,16 +439,17 @@ function LogsPageInner() {
               <div className="overflow-x-auto">
               <table className="w-full min-w-[860px] text-left">
                 <thead>
-                  <tr className="border-b border-border text-[10.5px] uppercase tracking-wider text-muted-foreground">
-                    <th className="px-5 py-2.5 font-medium">{t.logs.tableTime}</th>
-                    <th className="py-2.5 font-medium">{t.logs.tableAction}</th>
-                    <th className="py-2.5 font-medium">{t.logs.tableSeverity}</th>
-                    <th className="py-2.5 font-medium">{t.logs.tableIp}</th>
-                    <th className="py-2.5 font-medium">{t.logs.tableRequest}</th>
-                    <th className="py-2.5 font-medium">{t.logs.tableRule}</th>
-                    <th className="py-2.5 font-medium">{t.logs.tableVerdict}</th>
-                    <th className="py-2.5 font-medium">{t.logs.tableStatusCode}</th>
-                    <th className="py-2.5 pr-5 font-medium">{t.logs.tableLatency}</th>
+                  <tr className="border-b border-border text-[10.5px] uppercase tracking-wider text-muted-foreground [&>th]:px-3 [&>th]:py-2.5 [&>th]:font-medium [&>th:first-child]:pl-5 [&>th:last-child]:pr-5">
+                    {show("time") && <th>{t.logs.tableTime}</th>}
+                    {show("app") && <th>{t.logs.tableApp}</th>}
+                    {show("action") && <th>{t.logs.tableAction}</th>}
+                    {show("severity") && <th>{t.logs.tableSeverity}</th>}
+                    {show("ip") && <th>{t.logs.tableIp}</th>}
+                    {show("request") && <th>{t.logs.tableRequest}</th>}
+                    {show("rule") && <th>{t.logs.tableRule}</th>}
+                    {show("verdict") && <th>{t.logs.tableVerdict}</th>}
+                    {show("status") && <th>{t.logs.tableStatusCode}</th>}
+                    {show("latency") && <th>{t.logs.tableLatency}</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -343,56 +457,81 @@ function LogsPageInner() {
                     <tr
                       key={log.id}
                       onClick={() => setDetail(log)}
-                      className="row-glow cursor-pointer border-b border-border/60 text-[12.5px]"
+                      className="row-glow cursor-pointer border-b border-border/60 text-[12.5px] [&>td]:px-3 [&>td]:py-2.5 [&>td:first-child]:pl-5 [&>td:last-child]:pr-5"
                     >
-                      <td className="px-5 py-2.5 font-mono text-[11.5px] text-muted-foreground">
-                        {formatTime(log.created_at)}
-                      </td>
-                      <td className="py-2.5">
-                        <ActionBadge value={log.action} />
-                      </td>
-                      <td className="py-2.5">
-                        {log.severity ? (
-                          <SeverityBadge value={log.severity} />
-                        ) : (
-                          <span className="text-muted-foreground">-</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 font-mono text-[12px]">{log.client_ip ?? "-"}</td>
-                      <td className="max-w-[260px] truncate py-2.5 font-mono text-[12px]">
-                        <span className="text-foreground">{log.method}</span>{" "}
-                        <span className="text-muted-foreground">{log.uri}</span>
-                      </td>
-                      <td className="max-w-[180px] truncate py-2.5 text-[12px]">
-                        {log.matched_rule_name ? (
-                          <>
-                            <span className="font-mono text-[10.5px] text-muted-foreground">
-                              #{log.matched_rule_id}
-                            </span>{" "}
-                            {log.matched_rule_name}
-                          </>
-                        ) : (
-                          <span className="text-muted-foreground">-</span>
-                        )}
-                      </td>
-                      <td className="py-2.5">
-                        {log.verdict && VERDICT_CLS[log.verdict] ? (
-                          <Badge
-                            variant="outline"
-                            className={`rounded border px-1.5 py-0 font-mono text-[10px] uppercase ${VERDICT_CLS[log.verdict]}`}
-                          >
-                            {VERDICT_LABEL[log.verdict]}
-                          </Badge>
-                        ) : (
-                          <span className="text-[12px] text-muted-foreground">-</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 font-mono text-[12px] text-muted-foreground">
-                        {log.status_code ?? "-"}
-                      </td>
-                      <td className="py-2.5 pr-5 font-mono text-[11.5px] text-muted-foreground">
-                        {log.latency_ms !== null ? `${log.latency_ms}ms` : "-"}
-                      </td>
+                      {show("time") && (
+                        <td className="font-mono text-[11.5px] text-muted-foreground">
+                          {formatTime(log.created_at)}
+                        </td>
+                      )}
+                      {show("app") && (
+                        <td className="max-w-[140px] truncate text-[12px]">
+                          {log.app_name ? (
+                            <span title={log.app_name}>{log.app_name}</span>
+                          ) : (
+                            <span className="text-muted-foreground">-</span>
+                          )}
+                        </td>
+                      )}
+                      {show("action") && (
+                        <td>
+                          <ActionBadge value={log.action} />
+                        </td>
+                      )}
+                      {show("severity") && (
+                        <td>
+                          {log.severity ? (
+                            <SeverityBadge value={log.severity} />
+                          ) : (
+                            <span className="text-muted-foreground">-</span>
+                          )}
+                        </td>
+                      )}
+                      {show("ip") && <td className="font-mono text-[12px]">{log.client_ip ?? "-"}</td>}
+                      {show("request") && (
+                        <td className="max-w-[260px] truncate font-mono text-[12px]">
+                          <span className="text-foreground">{log.method}</span>{" "}
+                          <span className="text-muted-foreground">{log.uri}</span>
+                        </td>
+                      )}
+                      {show("rule") && (
+                        <td className="max-w-[180px] truncate text-[12px]">
+                          {log.matched_rule_name ? (
+                            <>
+                              <span className="font-mono text-[10.5px] text-muted-foreground">
+                                #{log.matched_rule_id}
+                              </span>{" "}
+                              {log.matched_rule_name}
+                            </>
+                          ) : (
+                            <span className="text-muted-foreground">-</span>
+                          )}
+                        </td>
+                      )}
+                      {show("verdict") && (
+                        <td>
+                          {log.verdict && VERDICT_CLS[log.verdict] ? (
+                            <Badge
+                              variant="outline"
+                              className={`rounded border px-1.5 py-0 font-mono text-[10px] uppercase ${VERDICT_CLS[log.verdict]}`}
+                            >
+                              {VERDICT_LABEL[log.verdict]}
+                            </Badge>
+                          ) : (
+                            <span className="text-[12px] text-muted-foreground">-</span>
+                          )}
+                        </td>
+                      )}
+                      {show("status") && (
+                        <td className="font-mono text-[12px] text-muted-foreground">
+                          {log.status_code ?? "-"}
+                        </td>
+                      )}
+                      {show("latency") && (
+                        <td className="font-mono text-[11.5px] text-muted-foreground">
+                          {log.latency_ms !== null ? `${log.latency_ms}ms` : "-"}
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
@@ -447,6 +586,7 @@ function LogsPageInner() {
               </div>
               <DetailRow label={t.logs.rowRequestId} value={detail.request_id} mono />
               <DetailRow label={t.logs.rowTime} value={formatTime(detail.created_at)} mono />
+              <DetailRow label={t.logs.rowApp} value={detail.app_name ?? detail.app_slug ?? "-"} />
               <DetailRow label={t.logs.rowIp} value={detail.client_ip ?? "-"} mono />
               <DetailRow label={t.logs.rowRequest} value={`${detail.method} ${detail.uri}`} mono />
               <DetailRow label={t.logs.rowUa} value={detail.user_agent ?? "-"} mono />
@@ -469,6 +609,37 @@ function LogsPageInner() {
                     </pre>
                   )}
                 </div>
+              )}
+
+              {/* 请求头（按应用日志配置记录） */}
+              <section className="rounded-md border border-border bg-raised p-4">
+                <h4 className="mb-2 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
+                  {t.logs.detailHeaders}
+                </h4>
+                {detail.headers && Object.keys(detail.headers).length > 0 ? (
+                  <div className="max-h-[220px] overflow-y-auto rounded border border-border bg-[#090e15] p-2">
+                    {Object.entries(detail.headers).map(([k, v]) => (
+                      <div key={k} className="flex gap-2 py-0.5 font-mono text-[11.5px] leading-relaxed">
+                        <span className="shrink-0 text-[#60a5fa]">{k}:</span>
+                        <span className="break-all text-muted-foreground">{v}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[12px] text-muted-foreground">{t.logs.noHeaders}</p>
+                )}
+              </section>
+
+              {/* 请求体 */}
+              {detail.request_body && (
+                <section className="rounded-md border border-border bg-raised p-4">
+                  <h4 className="mb-2 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
+                    {t.logs.detailBody}
+                  </h4>
+                  <pre className="max-h-[200px] overflow-auto rounded border border-border bg-[#090e15] p-2 font-mono text-[11.5px] leading-relaxed break-all whitespace-pre-wrap text-muted-foreground">
+                    {detail.request_body}
+                  </pre>
+                </section>
               )}
 
               {/* 研判处置 */}

@@ -3,11 +3,22 @@
 export const REAL_IP_HEADERS = ["remote", "x-forwarded-for", "x-real-ip", "custom"] as const;
 export const HOST_MODES = ["origin", "upstream", "custom"] as const;
 
-// 私钥不回传，证书内容脱敏为存在性标记
+// 私钥不回传，证书内容脱敏为存在性标记；Basic Auth 用户密码哈希不回传
 export function serializeApp(app: Record<string, unknown>): Record<string, unknown> {
-  const { tls_key, tls_cert, ...rest } = app;
+  const { tls_key, tls_cert, basic_auth, ...rest } = app;
+  const auth = (basic_auth ?? null) as { enabled?: boolean; realm?: string; users?: unknown[] } | null;
   return {
     ...rest,
+    basic_auth: auth
+      ? {
+          enabled: auth.enabled === true,
+          realm: typeof auth.realm === "string" ? auth.realm : "Restricted",
+          users: (Array.isArray(auth.users) ? auth.users : []).map((u) => ({
+            username: String((u as { username?: unknown })?.username ?? ""),
+            has_password: Boolean((u as { password_hash?: unknown })?.password_hash),
+          })),
+        }
+      : { enabled: false, realm: "Restricted", users: [] },
     has_tls_cert: typeof tls_cert === "string" && tls_cert.includes("BEGIN CERTIFICATE"),
     has_tls_key: typeof tls_key === "string" && tls_key.includes("PRIVATE KEY"),
   };
@@ -70,3 +81,4 @@ export function validateGatewayConfig(body: Record<string, unknown>): string | n
   }
   return null;
 }
+

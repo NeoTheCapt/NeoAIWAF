@@ -12,6 +12,17 @@ import type { Duplex } from "stream";
 import { Readable } from "stream";
 import { ensureSeed } from "@/lib/waf/seed";
 import {
+  applyLogConfig,
+  basicAuthChallenge,
+  checkIpAcl,
+  invalidateAppRoutesCache,
+  isHeaderOpsEmpty,
+  loadAppRoutes,
+  matchAppRoute,
+  normalizeHeaderOps,
+  verifyBasicAuth,
+} from "@/lib/waf/access";
+import {
   invalidateAppCache,
   invalidateRuleCache,
   invalidateSettingsCache,
@@ -50,6 +61,12 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1MB（inspect 兜底上限；应用级上
  *  - custom：应用指定的自定义头（如 CF-Connecting-IP）
  * 取值缺失时回退到直连地址。
  */
+/** 归一化 IPv4-mapped IPv6（::ffff:x.x.x.x → x.x.x.x）：Node 双栈监听时 remoteAddress 常为此形式 */
+function normalizeMappedIp(ip: string): string {
+  const m = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip.trim());
+  return m ? m[1] : ip;
+}
+
 function resolveClientIp(
   app: ProtectedApp | undefined,
   headers: Record<string, string>,
@@ -64,7 +81,26 @@ function resolveClientIp(
   } else if (source === "custom" && app?.real_ip_custom_header) {
     value = (headers[app.real_ip_custom_header.toLowerCase()] ?? "").split(",")[0]?.trim() ?? "";
   }
-  return value || socketIp;
+  return normalizeMappedIp(value || socketIp);
+}
+
+interface ResolvedUpstream {
+  upstreamBase: string;
+  /** 重写后的请求 URI（含 query） */
+  requestUri: string;
+}
+
+/** 路径路由解析：命中 app_routes 规则则替换 upstream 并重写路径；未命中走应用默认 upstream */
+async function resolveUpstreamForApp(
+  app: ProtectedApp,
+  pathname: string,
+  queryString: string,
+): Promise<ResolvedUpstream> {
+  const routes = await loadAppRoutes(app.id);
+  const match = matchAppRoute(routes, pathname);
+  const upstreamBase = match?.upstreamBase ?? resolveUpstreamBase(app);
+  const path = match?.rewrittenPath ?? pathname;
+  return { upstreamBase, requestUri: queryString ? `${path}?${queryString}` : path };
 }
 
 /** 按应用配置改写发往上游的 Host 头：origin 透传 / upstream 用上游地址 / custom 自定义 */
@@ -215,6 +251,82 @@ function resolveUpstreamBase(app: ProtectedApp): string {
     .replace(/\/$/, "");
 }
 
+/** 访问控制判定结果（null = 放行） */
+interface AccessDeny {
+  status: number;
+  body: string;
+  ruleName: string;
+  matchedData: string | null;
+  headers?: Record<string, string>;
+}
+
+/**
+ * 应用级访问控制判定（一体化与 inspect 共用），顺序同 nginx 语义：
+ * 1. 维护模式 → 503 维护页
+ * 2. IP ACL（deny 优先，allow 非空白名单语义）→ 403
+ * 3. Basic Auth 凭据校验 → 401 + WWW-Authenticate
+ */
+async function evaluateAccessDeny(
+  app: ProtectedApp,
+  clientIp: string,
+  headers: Record<string, string>,
+  requestId: string,
+): Promise<AccessDeny | null> {
+  if (app.maintenance?.enabled) {
+    const message = app.maintenance.message?.trim() || "系统维护中，请稍后重试";
+    return {
+      status: 503,
+      body: blockPage(requestId, message, null),
+      ruleName: "维护模式",
+      matchedData: message,
+    };
+  }
+  if (checkIpAcl(app.ip_acl, clientIp) === "deny") {
+    return {
+      status: 403,
+      body: blockPage(requestId, "您的来源 IP 不在允许访问的范围内", null),
+      ruleName: "IP 访问控制",
+      matchedData: clientIp,
+    };
+  }
+  if (!(await verifyBasicAuth(app.basic_auth, headers["authorization"]))) {
+    return {
+      status: 401,
+      body: blockPage(requestId, "此应用受 Basic Auth 保护，请提供有效凭据", null),
+      ruleName: "Basic Auth 认证",
+      matchedData: null,
+      headers: { "www-authenticate": basicAuthChallenge(app.basic_auth) },
+    };
+  }
+  return null;
+}
+
+/**
+ * 解析最终代理目标：先按 app_routes 最长前缀匹配，命中则使用路由上游并按
+ * rewrite_prefix 重写路径；未命中回退应用默认 upstream_url 与原路径。
+ */
+async function resolveProxyTarget(
+  app: ProtectedApp,
+  pathname: string,
+  queryString: string,
+): Promise<{ upstreamBase: string; upstreamUrl: string }> {
+  const routes = await loadAppRoutes(app.id);
+  const routeMatch = matchAppRoute(routes, pathname);
+  const upstreamBase = routeMatch?.upstreamBase ?? resolveUpstreamBase(app);
+  const path = routeMatch?.rewrittenPath ?? pathname;
+  return { upstreamBase, upstreamUrl: `${upstreamBase}${path}${queryString ? `?${queryString}` : ""}` };
+}
+
+/** 按应用 log_config 生成日志 headers/body 字段（过滤 + 敏感头遮罩 + 截断） */
+function logFieldsFor(
+  app: ProtectedApp,
+  headers: Record<string, string>,
+  bodyText: string,
+): { headers: Record<string, string> | null; requestBody: string | null } {
+  const fields = applyLogConfig(app.log_config, headers, bodyText);
+  return { headers: fields.headers, requestBody: fields.body };
+}
+
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
   await ensureSeed();
   const startedAt = Date.now();
@@ -241,6 +353,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     invalidateRuleCache();
     invalidateAppCache();
     invalidateSettingsCache();
+    invalidateAppRoutesCache();
     sendJson(res, 200, { ok: true, reloaded_at: new Date().toISOString() });
     return;
   }
@@ -269,6 +382,34 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
   const clientIp = resolveClientIp(app, headers, req.socket.remoteAddress || "127.0.0.1");
   const userAgent = headers["user-agent"] ?? "";
+
+  // ---- 访问控制阶段（维护模式 / IP ACL / Basic Auth，不读请求体） ----
+  // 与 inspect 端点共用同一判定逻辑（下方 evaluateAccessDeny）
+  const aclDeny = await evaluateAccessDeny(app, clientIp, headers, requestId);
+  if (aclDeny) {
+    const logFields = applyLogConfig(app.log_config, headers, "");
+    await writeWafLog({
+      appId: app.id,
+      requestId,
+      clientIp,
+      method,
+      uri: restPath + (queryString ? `?${queryString}` : ""),
+      userAgent,
+      action: "blocked",
+      matchedRuleName: aclDeny.ruleName,
+      matchedData: aclDeny.matchedData,
+      statusCode: aclDeny.status,
+      latencyMs: Date.now() - startedAt,
+      headers: logFields.headers,
+      requestBody: logFields.body,
+    });
+    sendHtml(res, aclDeny.status, aclDeny.body, {
+      "x-waf-request-id": requestId,
+      ...(aclDeny.headers ?? {}),
+    });
+    return;
+  }
+
   const bodyText = await readBody(req, appBodyLimit(app));
 
   const wafCtx = buildWafContext({ method, restPath, queryString, headers, bodyText, clientIp });
@@ -297,6 +438,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       matchedData,
       statusCode: blockStatus,
       latencyMs: Date.now() - startedAt,
+      ...logFieldsFor(app, headers, bodyText),
     });
     sendHtml(res, blockStatus, blockPage(requestId, firstMatch?.msg ?? "未知规则", firstMatch?.ruleId ?? 0), {
       "x-waf-request-id": requestId,
@@ -304,19 +446,22 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  // ---- 转发下游上游应用 ----
-  const upstreamBase = resolveUpstreamBase(app);
-  const upstreamUrl = upstreamBase + wafCtx.requestUri;
+  // ---- 转发下游上游应用（先匹配应用内路径路由规则） ----
+  const { upstreamBase, upstreamUrl } = await resolveProxyTarget(app, restPath, queryString);
 
   const forwardHeaders = new Headers();
+  const reqRemove = new Set((app.header_ops?.request_remove ?? []).map((h) => h.toLowerCase()));
   for (const [key, value] of Object.entries(headers)) {
-    if (!HOP_BY_HOP.has(key)) forwardHeaders.set(key, value);
+    if (!HOP_BY_HOP.has(key) && !reqRemove.has(key)) forwardHeaders.set(key, value);
   }
   forwardHeaders.set("host", resolveUpstreamHost(app, req.headers.host ?? "", new URL(upstreamBase).host));
   forwardHeaders.set("x-forwarded-for", clientIp);
   forwardHeaders.set("x-real-ip", clientIp);
   forwardHeaders.set("x-forwarded-proto", url.protocol.replace(":", ""));
   forwardHeaders.set("x-waf-request-id", requestId);
+  for (const [key, value] of Object.entries(app.header_ops?.request_set ?? {})) {
+    forwardHeaders.set(key, value);
+  }
 
   let upstreamResponse: Response;
   try {
@@ -342,6 +487,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       statusCode: 502,
       latencyMs: Date.now() - startedAt,
       matchedData: `upstream_error: ${err instanceof Error ? err.message : String(err)}`,
+      ...logFieldsFor(app, headers, bodyText),
     });
     sendJson(res, 502, { error: "上游应用连接失败 (Bad Gateway)" });
     return;
@@ -363,6 +509,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     matchedData,
     statusCode: upstreamResponse.status,
     latencyMs: Date.now() - startedAt,
+    ...logFieldsFor(app, headers, bodyText),
   });
 
   // ---- 透传响应（流式） ----
@@ -375,6 +522,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   });
   responseHeaders["x-waf-request-id"] = requestId;
   responseHeaders["x-waf-engine"] = "neoaiwaf";
+  for (const key of app.header_ops?.response_remove ?? []) delete responseHeaders[key.toLowerCase()];
+  for (const [key, value] of Object.entries(app.header_ops?.response_set ?? {})) responseHeaders[key] = value;
   res.writeHead(upstreamResponse.status, responseHeaders);
   if (upstreamResponse.body) {
     Readable.fromWeb(upstreamResponse.body as import("stream/web").ReadableStream).pipe(res);
@@ -454,6 +603,40 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  // ---- 访问控制阶段（维护模式 / IP ACL / Basic Auth，先于 WAF 引擎与 body 处理） ----
+  const aclDenied = await evaluateAccessDeny(app, clientIp, headers, requestId);
+  if (aclDenied) {
+    await writeWafLog({
+      appId: app.id,
+      requestId,
+      clientIp,
+      method,
+      uri: url.pathname + (queryString ? `?${queryString}` : ""),
+      userAgent,
+      action: "blocked",
+      matchedRuleId: null,
+      matchedRuleName: aclDenied.ruleName,
+      matchedData: null,
+      category: "acl",
+      severity: null,
+      statusCode: aclDenied.status,
+      latencyMs: Date.now() - startedAt,
+      ...logFieldsFor(app, headers, ""),
+    });
+    sendJson(res, 200, {
+      decision: "block",
+      request_id: requestId,
+      block: {
+        status: aclDenied.status,
+        rule_id: 0,
+        msg: aclDenied.ruleName,
+        html: aclDenied.body,
+        extra_headers: aclDenied.headers,
+      },
+    });
+    return;
+  }
+
   const bodyText = typeof payload.body === "string" ? payload.body.slice(0, appBodyLimit(app)) : "";
 
   const restPath = route.prefix ? url.pathname.slice(route.prefix.length) || "/" : url.pathname;
@@ -477,6 +660,7 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
     severity: firstMatch?.severity ?? null,
     matchedData,
     latencyMs,
+    ...logFieldsFor(app, headers, bodyText),
   };
 
   // ---- 拦截（防护模式命中） ----
@@ -495,27 +679,34 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  // ---- 放行 / 检测放行：返回上游地址（接入层直接代理，不再经 Node 转发） ----
+  // ---- 放行 / 检测放行：路径路由匹配后返回上游地址（接入层直接代理，不再经 Node 转发） ----
   await writeWafLog({
     ...logBase,
     action: matches.length > 0 ? "detected" : "passed",
     statusCode: null, // 上游响应码由接入层 nginx access log 记录
   });
+  const routes = await loadAppRoutes(app.id);
+  const routeMatch = matchAppRoute(routes, restPath);
+  const upstreamBase = routeMatch?.upstreamBase ?? resolveUpstreamBase(app);
+  const requestUri = (routeMatch?.rewrittenPath ?? restPath) + (queryString ? `?${queryString}` : "");
   sendJson(res, 200, {
     decision: matches.length > 0 ? "detect" : "allow",
     request_id: requestId,
-    upstream_url: resolveInspectUpstream(app, wafCtx.requestUri),
+    upstream_url: resolveInspectUpstream(upstreamBase, requestUri),
+    request_headers_set: app.header_ops?.request_set ?? {},
+    request_headers_remove: app.header_ops?.request_remove ?? [],
+    response_headers_set: app.header_ops?.response_set ?? {},
+    response_headers_remove: app.header_ops?.response_remove ?? [],
     app: { id: app.id, slug: app.slug, mode: app.mode },
   });
 }
 
 /** inspect 模式上游地址：回环地址按 WAF_UPSTREAM_LOOPBACK_ALIAS 重写（compose 中为 app 容器服务名） */
-function resolveInspectUpstream(app: ProtectedApp, requestUri: string): string {
-  const base = resolveUpstreamBase(app);
+function resolveInspectUpstream(upstreamBase: string, requestUri: string): string {
   const alias = process.env.WAF_UPSTREAM_LOOPBACK_ALIAS;
   if (alias) {
     try {
-      const u = new URL(base);
+      const u = new URL(upstreamBase);
       if (["127.0.0.1", "localhost", "::1", "[::1]"].includes(u.hostname)) {
         return `${u.protocol}//${alias}${u.port ? `:${u.port}` : ""}${requestUri}`;
       }
@@ -523,7 +714,7 @@ function resolveInspectUpstream(app: ProtectedApp, requestUri: string): string {
       // 非标准 URL 时原样返回
     }
   }
-  return base + requestUri;
+  return upstreamBase + requestUri;
 }
 
 export interface GatewayTlsMaterial {

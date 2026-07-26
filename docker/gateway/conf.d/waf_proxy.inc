@@ -8,6 +8,26 @@ location / {
 
     access_by_lua_file /etc/nginx/lua/waf_access.lua;
 
+    # 应用级响应头改写（access 阶段由检测服务决策存入 ngx.ctx）
+    header_filter_by_lua_block {
+        local set = ngx.ctx.waf_resp_set
+        if type(set) == "table" then
+            for k, v in pairs(set) do
+                if type(k) == "string" and type(v) == "string" then
+                    ngx.header[k] = v
+                end
+            end
+        end
+        local rem = ngx.ctx.waf_resp_remove
+        if type(rem) == "table" then
+            for _, name in ipairs(rem) do
+                if type(name) == "string" then
+                    ngx.header[name] = nil
+                end
+            end
+        end
+    }
+
     # 变量形式 proxy_pass：完整上游 URL（含路径与 query）由检测服务返回
     proxy_pass $waf_upstream;
     proxy_http_version 1.1;

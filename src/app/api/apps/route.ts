@@ -6,6 +6,13 @@ import { ensureSeed } from "@/lib/waf/seed";
 import { ok, fail } from "@/lib/api";
 import { triggerGatewayReload } from "@/lib/waf/reload";
 import { serializeApp, validateGatewayConfig } from "./serialize";
+import {
+  normalizeBasicAuth,
+  normalizeHeaderOps as normalizeHeaderOpsInput,
+  normalizeIpAcl,
+  normalizeLogConfig,
+  normalizeMaintenance,
+} from "./access-config";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,7 +24,7 @@ export async function GET() {
     const { data: apps, error } = await client
       .from("protected_apps")
       .select(
-        "id, name, slug, domain, upstream_url, description, enabled, mode, rule_set_id, created_at, updated_at, real_ip_header, real_ip_custom_header, ws_enabled, host_mode, custom_host, upstream_timeout_sec, max_body_kb, tls_enabled, tls_cert, tls_key",
+        "id, name, slug, domain, upstream_url, description, enabled, mode, rule_set_id, created_at, updated_at, real_ip_header, real_ip_custom_header, ws_enabled, host_mode, custom_host, upstream_timeout_sec, max_body_kb, tls_enabled, tls_cert, tls_key, log_config, basic_auth, ip_acl, maintenance, header_ops",
       )
       .order("created_at", { ascending: true });
     if (error) throw new Error(`查询应用失败: ${error.message}`);
@@ -60,6 +67,11 @@ export async function POST(request: NextRequest) {
       tls_enabled?: boolean;
       tls_cert?: string | null;
       tls_key?: string | null;
+      log_config?: unknown;
+      ip_acl?: unknown;
+      maintenance?: unknown;
+      header_ops?: unknown;
+      basic_auth?: unknown;
     };
 
     if (!body.name?.trim()) return fail("应用名称不能为空");
@@ -80,6 +92,16 @@ export async function POST(request: NextRequest) {
     if (body.tls_enabled && (!body.tls_cert?.trim() || !body.tls_key?.trim())) {
       return fail("启用 HTTPS 证书时须同时提供证书与私钥（PEM）");
     }
+    // 访问控制/日志配置（可选，归一化；Basic Auth 新建时密码必填）
+    const normalizedLogConfig = body.log_config !== undefined ? normalizeLogConfig(body.log_config) : undefined;
+    if (typeof normalizedLogConfig === "string") return fail(normalizedLogConfig);
+    const normalizedIpAcl = body.ip_acl !== undefined ? normalizeIpAcl(body.ip_acl) : undefined;
+    if (typeof normalizedIpAcl === "string") return fail(normalizedIpAcl);
+    const normalizedMaintenance = body.maintenance !== undefined ? normalizeMaintenance(body.maintenance) : undefined;
+    const normalizedHeaderOps = body.header_ops !== undefined ? normalizeHeaderOpsInput(body.header_ops) : undefined;
+    if (typeof normalizedHeaderOps === "string") return fail(normalizedHeaderOps);
+    const normalizedBasicAuth = body.basic_auth !== undefined ? await normalizeBasicAuth(body.basic_auth, null) : undefined;
+    if (typeof normalizedBasicAuth === "string") return fail(normalizedBasicAuth);
 
     const client = getSupabaseClient();
     const { data, error } = await client
@@ -103,6 +125,11 @@ export async function POST(request: NextRequest) {
         tls_enabled: body.tls_enabled ?? false,
         tls_cert: body.tls_enabled ? (body.tls_cert ?? null) : null,
         tls_key: body.tls_enabled ? (body.tls_key ?? null) : null,
+        ...(normalizedLogConfig ? { log_config: normalizedLogConfig } : {}),
+        ...(normalizedIpAcl ? { ip_acl: normalizedIpAcl } : {}),
+        ...(normalizedMaintenance ? { maintenance: normalizedMaintenance } : {}),
+        ...(normalizedHeaderOps ? { header_ops: normalizedHeaderOps } : {}),
+        ...(normalizedBasicAuth ? { basic_auth: normalizedBasicAuth } : {}),
       })
       .select()
       .single();

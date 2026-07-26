@@ -19,10 +19,10 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 │   ├── server.ts                        # 进程入口：同时启动三个服务（Next 后台 + WAF 网关 + 演示站点）
 │   ├── app/                             # 管理后台（Next.js，端口 DEPLOY_RUN_PORT=5000）
 │   │   ├── api/
-│   │   │   ├── apps/                    # 接入应用 CRUD（含 domain 字段）
+│   │   │   ├── apps/                    # 接入应用 CRUD（含 domain + 五 jsonb 访问控制配置）+ [id]/routes 路径路由 CRUD
 │   │   │   ├── rulesets/                # 规则集 CRUD + [id]/clone 版本克隆 + [id]/sync-upstream CRS 上游同步
 │   │   │   ├── rules/                   # 规则 CRUD + rules/test 沙箱调试
-│   │   │   ├── logs/ + logs/export/     # 日志查询 + CSV 导出
+│   │   │   ├── logs/ + logs/export/     # 日志查询（关联应用名 + headers/body）+ CSV 导出
 │   │   │   ├── stats/                   # 仪表盘聚合统计
 │   │   │   ├── settings/                # 平台配置
 │   │   │   ├── system/info/             # 部署拓扑（后台/网关/下游地址）
@@ -102,11 +102,61 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 
 - `waf_logs` 增加 `verdict`（false_positive/false_negative/confirmed）/`verdict_note`/`verdict_at`/`verdict_by` 列；日志页行内标记 + 详情抽屉「研判处置」+「移交 AI」按钮（跳 `/chat?prompt=` 携带上下文，由 AI 用规则写工具压制误报/补漏报覆盖）。
 
+## 应用级访问控制与 Nginx 功能替代（替代 legacy nginx 层）
+
+让 WAF 后面的 HTTP 应用不再需要独立 nginx 适配层。五项 jsonb 配置存储于 `protected_apps`，经 `triggerGatewayReload` 热生效。
+
+### 执行链顺序（一体化模式与 inspect 共用 `evaluateAccessDeny`）
+
+1. `resolveRoute`（域名/slug 匹配应用）
+2. `resolveClientIp`（按 `real_ip_header` 还原，含 `::ffff:` IPv4-mapped 归一化）
+3. **维护模式** → 503 拦截页（`maintenance.enabled`）
+4. **IP ACL** → 403（`ip_acl.deny` 优先匹配，`allow` 非空时白名单语义；IPv4 CIDR 精确匹配，IPv6 段粒度前缀）
+5. **Basic Auth** → 401 + `WWW-Authenticate`（`basic_auth.enabled`，bcrypt 哈希，密码留空表示沿用已存哈希）
+6. **WAF 引擎检测**（CRS 异常评分）
+7. **路径路由** + **Header 改写** + **日志过滤** → 转发上游
+
+### 路径路由（`app_routes` 表）
+
+- `POST/PUT /api/apps/[id]/routes` 全量替换（requireAdmin），`GET` 列表。
+- 匹配语义：最长前缀段边界匹配（`/api` 命中 `/api/x` 不命中 `/apix`）+ `priority` tiebreak；未命中走应用默认 `upstream_url`。
+- `rewrite_prefix`：`"/"` 表剥离前缀，空值表不重写。inspect 返回完整 `upstream_url`（含重写后路径+query），Lua `proxy_pass $waf_upstream` 零改动。
+
+### Header 改写（`header_ops` jsonb）
+
+- `request_set`/`response_set`（键值设值）、`request_remove`/`response_remove`（数组删值）。
+- 高危 header 黑名单：`normalizeHeaderOps` 拒绝 host/content-length/connection/transfer-encoding。
+- 一体化模式：请求头在 `forwardHeaders` 阶段执行 set/remove；响应头在 `fetch` 返回后执行。
+- inspect 模式：返回 `request_headers_set/remove` + `response_headers_set/remove`；Lua access 阶段 `ngx.req.set_header` 执行请求头，`header_filter_by_lua_block`（`waf_proxy.inc`）执行响应头。
+
+### 日志记录配置（`log_config` jsonb）
+
+- `headers`：`all`（全量记录）/ `none`（不记录）/ `list`（仅 `header_list` 指定头）。
+- `mask_headers`：敏感头遮罩为 `***`（默认 authorization/cookie/x-api-key/proxy-authorization）。
+- `log_body`：是否记录请求体（截断 4KB）。
+- `applyLogConfig()`（`access.ts`）统一过滤 + 遮罩 + 截断；网关所有 `writeWafLog` 调用经 `logFieldsFor()` 注入。
+- `waf_logs` 表新增 `headers`(jsonb) / `request_body`(text) 列。
+
+### 日志中心可配置列
+
+- 日志页支持 10 列动态显隐（时间/应用/动作/级别/IP/请求/规则/研判/状态码/耗时）。
+- 配置持久化于 `localStorage`（`neoaiwaf-log-cols`），默认显示 8 列。
+- 日志列表关联 `protected_apps` 输出 `app_name`/`app_slug`；详情抽屉展示 headers（小表格）与 request_body（pre 块）。
+
+### 关键文件
+
+- `src/lib/waf/access.ts` — 路由匹配/IP ACL/Basic Auth/日志过滤 + 15s 缓存（`loadAppRoutes`/`invalidateAppRoutesCache`）。
+- `src/lib/gateway/server.ts` — `evaluateAccessDeny`（维护→ACL→Auth）、`resolveProxyTarget`（路由+重写）、`normalizeMappedIp`、一体化与 inspect 双路径。
+- `src/app/api/apps/access-config.ts` — 五项配置归一化（含 bcrypt 哈希、高危 header 防护）。
+- `src/app/api/apps/serialize.ts` — 序列化输出（basic_auth 脱敏只返 username+has_password）。
+- `src/app/apps/app-access-form.tsx` — 前端五 Tab 编辑器（基本/路由/访问控制/Header/日志）。
+- `docker/gateway/lua/waf_access.lua` + `conf.d/waf_proxy.inc` — Lua 侧 block extra_headers + 请求/响应头改写执行。
+
 ## 高性能接入层（OpenResty，生产推荐）
 
 - **架构**：外置检测 WAF 模式（同 SafeLine/Authelia）——OpenResty(nginx+Lua) 为唯一流量入口 80/443（TLS 终止、HTTP/2、gzip、连接复用），Lua(`docker/gateway/lua/waf_access.lua`) 在 access 阶段同步调用 Node `POST /__waf/inspect`，按 `decision` 执行：`allow/detect`→按返回的 `upstream_url` 直接代理业务上游（**流量不经 Node 转发**）；`block`→输出检测服务生成的拦截页 HTML；`no_route`/`unavailable`→404/503。
 - **检测端点**：`/__waf/inspect` 接收 `{request_id, method, uri, host, headers, body, client_ip}`，恒返回 200+JSON 决策；决策写 `waf_logs`（放行/检测的 `status_code=null`，上游响应码由 nginx access log 记录）；body 上限 1MB（与 nginx `client_body_buffer_size` 对齐）。
-- **真实客户端 IP**：inspect 与一体化模式共用 `resolveClientIp`（按应用 `real_ip_header` 配置从透传头 XFF/X-Real-IP/自定义头还原，Lua 上报的 `client_ip` 仅作 remote 兜底）——生产位于 LB/CDN 之后时必须在应用配置中将真实 IP 来源设为 `x-forwarded-for`，否则日志来源 IP 全为前置代理内网 IP。compose 模式另可配置 `WAF_REAL_IP_FROM`（逗号分隔信任 CIDR）让 nginx 层（`set_real_ip_from`+`real_ip_recursive`，Dockerfile CMD 启动时生成 `conf.d/00-real-ip.conf`）直接还原 `$remote_addr`，access log 与下游 XFF 链同步正确。
+- **真实客户端 IP**：inspect 与一体化模式共用 `resolveClientIp`（按应用 `real_ip_header` 配置从透传头 XFF/X-Real-IP/自定义头还原，含 `::ffff:` IPv4-mapped IPv6 归一化，Lua 上报的 `client_ip` 仅作 remote 兜底）——生产位于 LB/CDN 之后时必须在应用配置中将真实 IP 来源设为 `x-forwarded-for`，否则日志来源 IP 全为前置代理内网 IP。compose 模式另可配置 `WAF_REAL_IP_FROM`（逗号分隔信任 CIDR）让 nginx 层（`set_real_ip_from`+`real_ip_recursive`，Dockerfile CMD 启动时生成 `conf.d/00-real-ip.conf`）直接还原 `$remote_addr`，access log 与下游 XFF 链同步正确。
 - **上游重写**：inspect 返回的上游地址中回环 host 按 `WAF_UPSTREAM_LOOPBACK_ALIAS` 重写（compose 中为 app 服务名，使 gateway 容器可达）。
 - **fail-close**：检测服务不可达时接入层返回 502——上游路由由检测服务动态决策，无安全回退（fail-open 无意义）。
 - **fail-safe 细节**：nginx `resolver 127.0.0.11`（Docker DNS，变量形式 proxy_pass 必需）；Lua 侧 resty.http 3s 超时 + keepalive 连接池。
@@ -166,7 +216,7 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 ## 验证
 
 - 所有检查与接口测试必须经 `test_run` 执行（自动跑 `pnpm lint --quiet` / `pnpm ts-check`）。注意：`test_run` 会把 `localhost:<任意端口>` 重写为主端口 5000，网关（5100）/下游（5200）的端口级验证需用 exec_shell 直连 `127.0.0.1:5100`。
-- 关键回归用例（网关 5100 端口）：`/demo/api/products?q=1%27%20OR%20%271%27%3D%271` 应返回 403（CRS 942100 libinjection 命中）；`/demo/search?q=<script>alert(1)</script>` 应返回 403；`?q=phone` 应返回 200；`Host: demo-shop.neoaiwaf.local` 直接访问 `/api/products` 应命中域名路由。
+- 关键回归用例（网关 5100 端口）：`/demo/api/products?q=1%27%20OR%20%271%27%3D%271` 应返回 403（CRS 942100 libinjection 命中）；`/demo/search?q=<script>alert(1)</script>` 应返回 403；`?q=phone` 应返回 200；`Host: demo-shop.neoaiwaf.local` 直接访问 `/api/products` 应命中域名路由。访问控制验证：Basic Auth 无凭据 401+`WWW-Authenticate`、正确凭据 200；IP ACL deny 403、allow 白名单语义；维护模式 503；路径路由段边界匹配 + rewrite_prefix 剥离；Header 改写 response_set/response_remove 生效；日志 headers 按模式记录 + 敏感头遮罩。
 - 公网网关域名上发起攻击载荷会被沙箱边缘代理拦截（444），属平台行为，不代表 WAF 失效。
 - **CRS 语义注意**：901 规则含无条件归零 SecAction，单步测试 949 评分会先被清零——属 CRS 正确语义，非 bug；评分链路须以完整请求（网关端到端）验证。
 - **PostgREST embedding 陷阱**：`protected_apps`→`rule_sets` 无外键，select 内嵌 `rule_sets(name)` 会 400；详情查询一律两步查询（先主表再关联表）。
