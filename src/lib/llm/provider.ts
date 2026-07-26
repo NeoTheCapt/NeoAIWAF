@@ -107,12 +107,16 @@ function openaiUrl(baseUrl: string, path: string): string {
  * OpenAI o1/o3/o4 系列推理模型以及部分新模型不接受 max_tokens 参数，
  * 传入会报 400: Unsupported parameter: 'max_tokens'。
  */
-function needsMaxCompletionTokens(model: string | null): boolean {
+export function needsMaxCompletionTokens(model: string | null): boolean {
   if (!model) return false;
   const m = model.toLowerCase();
-  // o1/o3/o4 系列推理模型
-  if (/^o[134]\b/.test(m)) return true;
-  return false;
+  // OpenAI o1/o3/o4 推理模型以及 GPT-5 系列均要求 max_completion_tokens。
+  return /^(?:o[134]|gpt-5)(?:[.\-]|$)/.test(m);
+}
+
+/** OpenAI 推理模型与 GPT-5 系列仅接受默认 temperature=1，调用时应省略该参数。 */
+export function supportsCustomTemperature(model: string | null): boolean {
+  return !needsMaxCompletionTokens(model);
 }
 
 async function openaiRequest(
@@ -128,7 +132,12 @@ async function openaiRequest(
     stream,
     ...extra,
   };
-  if (params.temperature !== undefined) body.temperature = params.temperature;
+  if (supportsCustomTemperature(row.model)) {
+    if (params.temperature !== undefined) body.temperature = params.temperature;
+  } else {
+    // 同时移除 extra_params 中可能配置的 temperature，避免推理模型返回 400。
+    delete body.temperature;
+  }
   // 如果 extra_params 已显式设置了 max_completion_tokens 或 max_tokens，则不重复设置
   const hasManualTokenParam =
     "max_completion_tokens" in extra || "max_tokens" in extra;
