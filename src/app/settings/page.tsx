@@ -252,10 +252,8 @@ export default function SettingsPage() {
             </div>
           </CardContent>
         </Card>
-      </div>
 
-      {/* GeoIP */}
-      <div>
+        {/* GeoIP */}
         <GeoipCard />
       </div>
     </div>
