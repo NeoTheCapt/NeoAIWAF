@@ -36,17 +36,73 @@
 - Providers: built-in default / OpenAI-compatible / Anthropic; base_url, API key (masked in API responses), model, temperature, max_tokens, top_p, extra JSON params
 - Multiple configs, default switching, enable toggle, connection testing
 
+### Application-Level Access Control
+
+- **Maintenance mode**: one-click maintenance page (503) with custom message
+- **IP ACL**: IPv4/IPv6 CIDR allow/deny lists with whitelist/blacklist semantics
+- **Basic Auth**: bcrypt-hashed credentials, multiple accounts supported
+- **Path routing**: longest-prefix segment-boundary matching + `rewrite_prefix`, priority-based upstream dispatch
+- **Header rewriting**: request/response header set/remove with high-risk header blacklist
+- **Log recording**: configurable header capture modes (all/none/list), sensitive header masking, request body truncation
+
+### GeoIP Geolocation
+
+- Integrated MaxMind GeoLite2 City database for automatic client IP geolocation in logs
+- Upload `.mmdb` files manually or auto-download with a License Key
+- Configurable GeoIP column in the log center
+
 ### UI & Experience
 
 - Dark SOC command-center aesthetic (dark-only), information density first
-- **i18n**: Simplified Chinese / English, one-click switch in Settings, persisted locally
+- **i18n**: Simplified Chinese / English, one-click switch in the sidebar, persisted locally
 - **Mobile-ready**: drawer navigation, horizontally scrollable tables, single-column forms
+- **Log center**: 10 configurable columns (localStorage persisted), inline verdict marking, detail drawer, refresh button
 
 ### Production Deployment
 
 - **Compose high-performance mode (recommended)**: OpenResty (nginx+Lua) as the sole 80/443 entry; the Lua access phase synchronously calls `/__waf/inspect`; allowed traffic proxies straight to the upstream without Node forwarding
 - **All-in-one container**: the Node gateway serves 80/443 directly with built-in HTTPS (self-signed certs auto-generated if missing)
 - Non-root runtime, fail-close edge, health check `GET /__waf/health`
+
+---
+
+## Screenshots
+
+### Security Posture (Dashboard)
+
+![Dashboard](docs/screenshots/dashboard.png)
+
+### Application Onboarding
+
+![Apps](docs/screenshots/apps.png)
+
+### Rule Management
+
+![Rules](docs/screenshots/rules.png)
+
+### Log Center
+
+![Logs](docs/screenshots/logs.png)
+
+### AI Security Assistant
+
+![AI Assistant](docs/screenshots/chat.png)
+
+### AI Audit
+
+![Audit](docs/screenshots/audit.png)
+
+### System Settings
+
+![Settings](docs/screenshots/settings.png)
+
+### User Management
+
+![Users](docs/screenshots/users.png)
+
+### Security Logs
+
+![Security Logs](docs/screenshots/security-logs.png)
 
 ---
 
