@@ -259,6 +259,7 @@ export const llmConfigs = pgTable(
     temperature: real("temperature"),
     maxTokens: integer("max_tokens"),
     topP: real("top_p"),
+    reasoningEffort: varchar("reasoning_effort", { length: 16 }), // 推理强度：none|minimal|low|medium|high|xhigh（仅推理模型生效）
     extraParams: jsonb("extra_params"), // 其他 OpenAI 兼容参数（如 presence_penalty 等）
     isDefault: boolean("is_default").notNull().default(false),
     enabled: boolean("enabled").notNull().default(true),

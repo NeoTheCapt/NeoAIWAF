@@ -3,7 +3,7 @@
 import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
-import { invalidateLLMConfigCache } from "@/lib/llm/provider";
+import { invalidateLLMConfigCache, REASONING_EFFORTS } from "@/lib/llm/provider";
 import { requireAdmin, isGuardFail } from "@/lib/auth/guard";
 
 export const runtime = "nodejs";
@@ -21,9 +21,21 @@ interface ConfigPayload {
   model?: unknown;
   temperature?: unknown;
   max_tokens?: unknown;
+  reasoning_effort?: unknown;
   extra_params?: unknown;
   is_default?: unknown;
   enabled?: unknown;
+}
+
+/** 归一化 reasoning_effort：空值→null，非法档位→报错字符串 */
+export function normalizeReasoningEffort(value: unknown): string | null | { error: string } {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") return { error: "reasoning_effort 必须是字符串" };
+  const v = value.trim().toLowerCase();
+  if (!(REASONING_EFFORTS as readonly string[]).includes(v)) {
+    return { error: `reasoning_effort 仅支持：${REASONING_EFFORTS.join(" / ")}` };
+  }
+  return v;
 }
 
 function maskKey(key: string | null): string | null {
@@ -58,6 +70,8 @@ export async function POST(request: NextRequest) {
   if (!baseUrl) return fail("接口地址（base_url）不能为空");
   const model = typeof body.model === "string" ? body.model.trim() : "";
   if (!model) return fail("模型名称不能为空");
+  const effort = normalizeReasoningEffort(body.reasoning_effort);
+  if (effort !== null && typeof effort === "object") return fail(effort.error);
 
   const client = getSupabaseClient();
   const row: Record<string, unknown> = {
@@ -68,6 +82,7 @@ export async function POST(request: NextRequest) {
     api_key: typeof body.api_key === "string" && body.api_key ? body.api_key : null,
     temperature: typeof body.temperature === "number" ? body.temperature : null,
     max_tokens: typeof body.max_tokens === "number" ? body.max_tokens : null,
+    reasoning_effort: effort,
     extra_params: body.extra_params && typeof body.extra_params === "object" ? body.extra_params : null,
     is_default: body.is_default === true,
     enabled: body.enabled !== false,

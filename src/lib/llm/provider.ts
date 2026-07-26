@@ -17,10 +17,20 @@ export interface LLMConfigRow {
   model: string | null;
   temperature: number | null;
   max_tokens: number | null;
+  reasoning_effort: string | null;
   extra_params: Record<string, unknown> | null;
   is_default: boolean;
   enabled: boolean;
 }
+
+/**
+ * 推理强度档位（OpenAI reasoning models；各模型支持的子集不同，
+ * 如 o 系列支持 low/medium/high，gpt-5 起支持 minimal，更高档位随新模型扩展）。
+ * 该参数与模型强绑定，仅作为模型配置字段存在，不进入全局 AI 参数——
+ * 非推理模型收到 reasoning_effort 会返回 400。
+ */
+export const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
@@ -33,6 +43,9 @@ export interface ChatMessage {
  * 2. 模型配置字段（llm_configs.temperature / max_tokens）——针对该模型单独调优
  * 3. 调用方传入的 ChatParams ——通常是「设置页 → AI 助手参数」中的全局默认值
  * 即：模型配置留空时回落到全局默认；调用方一般不需要关心模型配置是否存在。
+ *
+ * reasoning_effort 例外：与模型能力强绑定（非推理模型收到会 400），
+ * 仅存在于模型配置（含 extra_params），不参与全局兜底。
  */
 export interface ChatParams {
   temperature?: number;
@@ -127,6 +140,15 @@ export function supportsCustomTemperature(model: string | null): boolean {
   return !needsMaxCompletionTokens(model);
 }
 
+/**
+ * 判断模型是否支持 reasoning_effort 参数。
+ * 与 needsMaxCompletionTokens 同一集合：o1/o3/o4 推理模型 + GPT-5 系列。
+ * 非推理模型发送该参数会返回 400 Unsupported parameter。
+ */
+export function supportsReasoningEffort(model: string | null): boolean {
+  return needsMaxCompletionTokens(model);
+}
+
 async function openaiRequest(
   row: LLMConfigRow,
   messages: ChatMessage[],
@@ -158,6 +180,13 @@ async function openaiRequest(
     } else {
       body.max_tokens = params.maxTokens;
     }
+  }
+  // 推理强度：纯模型配置参数（extra_params 显式设置最高优先）；非推理模型不发送，避免 400
+  if (supportsReasoningEffort(row.model)) {
+    const effort = (extra.reasoning_effort as string | undefined) ?? row.reasoning_effort;
+    if (effort) body.reasoning_effort = effort;
+  } else {
+    delete body.reasoning_effort;
   }
   const response = await fetch(openaiUrl(row.base_url ?? "", "/chat/completions"), {
     method: "POST",
