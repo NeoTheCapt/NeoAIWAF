@@ -106,6 +106,7 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 
 - **架构**：外置检测 WAF 模式（同 SafeLine/Authelia）——OpenResty(nginx+Lua) 为唯一流量入口 80/443（TLS 终止、HTTP/2、gzip、连接复用），Lua(`docker/gateway/lua/waf_access.lua`) 在 access 阶段同步调用 Node `POST /__waf/inspect`，按 `decision` 执行：`allow/detect`→按返回的 `upstream_url` 直接代理业务上游（**流量不经 Node 转发**）；`block`→输出检测服务生成的拦截页 HTML；`no_route`/`unavailable`→404/503。
 - **检测端点**：`/__waf/inspect` 接收 `{request_id, method, uri, host, headers, body, client_ip}`，恒返回 200+JSON 决策；决策写 `waf_logs`（放行/检测的 `status_code=null`，上游响应码由 nginx access log 记录）；body 上限 1MB（与 nginx `client_body_buffer_size` 对齐）。
+- **真实客户端 IP**：inspect 与一体化模式共用 `resolveClientIp`（按应用 `real_ip_header` 配置从透传头 XFF/X-Real-IP/自定义头还原，Lua 上报的 `client_ip` 仅作 remote 兜底）——生产位于 LB/CDN 之后时必须在应用配置中将真实 IP 来源设为 `x-forwarded-for`，否则日志来源 IP 全为前置代理内网 IP。compose 模式另可配置 `WAF_REAL_IP_FROM`（逗号分隔信任 CIDR）让 nginx 层（`set_real_ip_from`+`real_ip_recursive`，Dockerfile CMD 启动时生成 `conf.d/00-real-ip.conf`）直接还原 `$remote_addr`，access log 与下游 XFF 链同步正确。
 - **上游重写**：inspect 返回的上游地址中回环 host 按 `WAF_UPSTREAM_LOOPBACK_ALIAS` 重写（compose 中为 app 服务名，使 gateway 容器可达）。
 - **fail-close**：检测服务不可达时接入层返回 502——上游路由由检测服务动态决策，无安全回退（fail-open 无意义）。
 - **fail-safe 细节**：nginx `resolver 127.0.0.11`（Docker DNS，变量形式 proxy_pass 必需）；Lua 侧 resty.http 3s 超时 + keepalive 连接池。

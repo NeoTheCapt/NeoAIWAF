@@ -20,6 +20,9 @@ services:
     environment:
       WAF_INSPECT_URL: "http://app:5100/__waf/inspect"
       WAF_INTERNAL_TOKEN: "${WAF_INTERNAL_TOKEN:-}"
+      # 前置代理/LB 信任网段（逗号分隔 CIDR）：配置后 nginx 层还原真实客户端 IP
+      # 示例：WAF_REAL_IP_FROM=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+      WAF_REAL_IP_FROM: "${WAF_REAL_IP_FROM:-}"
     volumes:
       # 与 app 容器共享 TLS 证书（app 首次启动自动生成自签名证书；放置生产证书即被加载）
       - neoaiwaf-tls:/etc/nginx/tls:ro

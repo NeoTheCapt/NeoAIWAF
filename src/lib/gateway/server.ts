@@ -436,7 +436,7 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
   for (const [key, value] of Object.entries(payload.headers ?? {})) {
     if (typeof value === "string") headers[key.toLowerCase()] = value;
   }
-  const clientIp = String(payload.client_ip ?? "") || "127.0.0.1";
+  const payloadClientIp = String(payload.client_ip ?? "");
   const userAgent = headers["user-agent"] ?? "";
   const route = await resolveRouteFromParts(hostHeader, url.pathname);
   if (!route) {
@@ -444,6 +444,11 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
   const { app } = route;
+  // 真实客户端 IP：与一体化模式同一语义，按应用 real_ip_header 配置从透传头
+  // （X-Forwarded-For / X-Real-IP / 自定义头）还原——生产环境接入层（OpenResty）
+  // 通常位于 LB/CDN 之后，Lua 上报的 remote_addr 是前置代理的内网 IP，
+  // 直接使用会导致日志与检测的来源 IP 全部失真。
+  const clientIp = resolveClientIp(app, headers, payloadClientIp || "127.0.0.1");
   if (!app.enabled) {
     sendJson(res, 200, { decision: "unavailable", request_id: requestId, status: 503, app: { name: app.name } });
     return;
