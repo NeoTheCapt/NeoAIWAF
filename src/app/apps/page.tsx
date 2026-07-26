@@ -182,14 +182,14 @@ export default function AppsPage() {
     // 访问控制配置回填（Basic Auth 用户仅回显用户名，密码留空表示不变）
     setAccessForm(accessFormFromApp(app as unknown as Record<string, unknown>));
     setDialogOpen(true);
-    // 路由规则独立加载（GET /api/apps/[id]/routes，data 为数组）
+    // 路由规则独立加载（GET /api/apps/[id]/routes，data.items 为数组）
     void fetch(`/api/apps/${app.id}/routes`, { cache: "no-store" })
       .then((r) => r.json())
-      .then((json: ApiJson<Array<{ path_prefix: string; upstream_url: string; rewrite_prefix: string | null; priority: number; enabled: boolean }>>) => {
-        if (json.success && Array.isArray(json.data)) {
+      .then((json: ApiJson<{ items: Array<{ path_prefix: string; upstream_url: string; rewrite_prefix: string | null; priority: number; enabled: boolean }> }>) => {
+        if (json.success && Array.isArray(json.data?.items)) {
           setAccessForm((prev) => ({
             ...prev,
-            routes: (json.data ?? []).map((r) => ({
+            routes: json.data!.items.map((r) => ({
               path_prefix: r.path_prefix,
               upstream_url: r.upstream_url,
               rewrite_prefix: r.rewrite_prefix ?? "",
@@ -244,7 +244,7 @@ export default function AppsPage() {
         const routesRes = await fetch(`/api/apps/${appId}/routes`, {
           method: "PUT",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ routes: routesPayload }),
+          body: JSON.stringify({ items: routesPayload }),
         });
         const routesJson = (await routesRes.json()) as ApiJson<unknown>;
         if (!routesJson.success) throw new Error(routesJson.error ?? t.apps.saveFailed);
