@@ -31,10 +31,11 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 │   │   │   ├── audit/                   # 审计报告查询/删除
 │   │   │   ├── chat/ + chat/confirm/ + chat/sessions/  # AI 安全助手（SSE 流式+工具协议）/ 写操作确认 / 会话持久化
 │   │   │   ├── changes/ + [id]/rollback/# 变更记录查询 / 回滚
-│   │   │   ├── llm-configs/ + [id]/test/# LLM 多 provider 配置 CRUD + 连接测试
-│   │   │   └── logs/[id]/verdict/       # 日志误报/漏报研判标记
+│   │   │   ├── llm-configs/ + [id]/test/# LLM 多 provider 配置 CRUD + 连接测试（requireAdmin）
+│   │   │   ├── logs/[id]/verdict/       # 日志误报/漏报研判标记
+│   │   │   └── admin/system-logs/       # 系统级日志查询（requireAdmin，level/category/q 过滤+分页）
 │   │   ├── page.tsx                     # 仪表盘
-│   │   ├── apps|rules|logs|audit|chat|settings/page.tsx
+│   │   ├── apps|rules|logs|audit|chat|settings|system-logs/page.tsx
 │   ├── lib/
 │   │   ├── gateway/server.ts            # WAF 网关（一体化反代 + /__waf/inspect 外置检测端点，5100）
 │   │   ├── demo-shop/server.ts          # 独立演示业务站点/下游上游（端口 WAF_DEMO_PORT=5200）
@@ -53,7 +54,8 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 │   │   │   ├── tools.ts                 # AI 工具注册表（11 读 + 10 写，写操作快照+回滚）
 │   │   │   └── orchestrator.ts          # tool_call 协议编排、确认挂起、SSE 事件流
 │   │   ├── llm.ts                       # LLMClient 工厂 + sseResponse 工具
-│   │   ├── llm/provider.ts              # 多 provider 调用层（coze-default/openai-compatible/anthropic）
+│   │   ├── llm/provider.ts              # 多 provider 调用层（coze-default/openai-compatible/anthropic）+ logAiCall 日志
+│   │   ├── system-log.ts                # 系统级日志写入（writeSystemLog/sysLog.debug/info/warn/error）
 │   │   └── i18n/                        # 多语言：zh-CN.ts(基线/类型源) + en-US.ts(同构) + index.tsx(Provider/useI18n, localStorage 持久化)
 │   └── storage/database/shared/schema.ts# Drizzle 表结构（改动后 coze-coding-ai db upgrade）
 ├── crs-data/                            # CRS 4.28.0 原版资源：crs-rules.json（321 条种子）+ 25 个 .data 文件
@@ -96,7 +98,20 @@ NeoAIWAF —— 内置 ModSecurity 兼容引擎（CRS 异常评分模型）+ OWA
 - **写操作确认流**：写工具不直接执行——发 `confirmation_required` 事件挂起（确认项存内存 Map，重启失效）→ 前端确认卡片 → `POST /api/chat/confirm`（可带 session_id 落库总结）执行 → `change_logs` 记录 before/after 快照 → `triggerGatewayReload` 热生效。
 - **回滚**：`POST /api/changes/[id]/rollback` 按快照反向操作（恢复/重建/删除），原记录标 `rolled_back` 并新增一条 rollback 记录。
 - **LLM 配置**：`llm_configs` 表多 provider（coze-default/openai-compatible/anthropic），`provider.ts` 的 `resolveActiveConfig()` 取 is_default+enabled 配置（带缓存，`invalidateLLMConfigCache` 失效）；api_key 返回时脱敏（api_key_masked/has_api_key）。设置页卡片管理 + 连接测试。
+- **AI 参数边界（全局 + 模型分层）**：
+  - **连接参数**（仅模型配置）：provider/base_url/api_key/model。
+  - **编排参数**（仅全局 `waf_settings`，与模型无关）：`ai_max_tool_rounds`(8)/`ai_context_messages`(30)/`ai_system_prompt`（空=内置）。
+  - **生成参数分层**（优先级高→低）：模型配置 `extra_params` 同名参数 > 模型配置 `temperature`/`max_tokens`（留空继承）> 全局 `ai_temperature`(0.3)/`ai_max_tokens`(4096)。合并在 `provider.ts` 的 `chatInvoke`/`chatStream`（`active.x ?? params.x`），orchestrator 与 audit/generate-rule 均走 provider 层，无绕过。
+  - **模型专属参数**（仅模型配置，无全局兜底）：`reasoning_effort`（none/minimal/low/medium/high/xhigh，空=模型默认不发送）——仅对推理模型（`supportsReasoningEffort`：o 系列/GPT-5）发送，非推理模型自动忽略防 400；`extra_params.reasoning_effort` 显式设置时优先。reasoning tokens 计入输出 token，推理模型需预留足够 max_tokens。Anthropic 无对应档位，extended thinking 走 `extra_params.thinking` 手动配置。
+  - 所有 AI 功能（chat 编排、规则生成、审计）统一走 `provider.ts`，自动获得多 provider + logAiCall 日志；任务级温度偏好（generate-rule 0.4 / audit 0.3）仅作调用方兜底传入。
 - **审计合并**：审计报告生成已并入 chat prompt 模板（前端模板按钮/`/chat?prompt=` 自动发送），`save_audit_report` 写工具落库；`/api/ai/audit` 旧流式路由保留兼容。
+
+## 系统级日志
+
+- **表结构**：`system_logs`（id/level/category/message/metadata jsonb/created_at），RLS 已启用。
+- **写入**：`src/lib/system-log.ts` — `sysLog.debug/info/warn/error(category, message, metadata?)` 通用写入 + `logAiCall()` 记录 LLM 调用（provider/model/请求摘要/响应/延迟/usage/error/stream）。
+- **AI 调用日志**：`provider.ts` 的 `chatInvoke`/`chatStream` 包装 `logAiCall`，记录每次 LLM 请求与响应摘要；`orchestrator.ts` 工具执行 `sysLog.info`。
+- **查询**：`GET /api/admin/system-logs`（requireAdmin，level/category/q 过滤 + 分页）；前端 `/system-logs` 页（侧边导航 admin 可见）。
 
 ## 日志研判闭环
 

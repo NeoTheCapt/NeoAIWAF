@@ -4,6 +4,7 @@
 import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { createLLMClient } from "@/lib/llm";
+import { logAiCall } from "@/lib/system-log";
 
 export type LLMProvider = "coze-default" | "openai-compatible" | "anthropic";
 
@@ -16,16 +17,36 @@ export interface LLMConfigRow {
   model: string | null;
   temperature: number | null;
   max_tokens: number | null;
+  reasoning_effort: string | null;
   extra_params: Record<string, unknown> | null;
   is_default: boolean;
   enabled: boolean;
 }
+
+/**
+ * 推理强度档位（OpenAI reasoning models；各模型支持的子集不同，
+ * 如 o 系列支持 low/medium/high，gpt-5 起支持 minimal，更高档位随新模型扩展）。
+ * 该参数与模型强绑定，仅作为模型配置字段存在，不进入全局 AI 参数——
+ * 非推理模型收到 reasoning_effort 会返回 400。
+ */
+export const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
   content: string;
 }
 
+/**
+ * 生成参数分层语义（优先级从高到低）：
+ * 1. 模型配置 extra_params 中显式设置的同名参数（provider 特有逃生舱）
+ * 2. 模型配置字段（llm_configs.temperature / max_tokens）——针对该模型单独调优
+ * 3. 调用方传入的 ChatParams ——通常是「设置页 → AI 助手参数」中的全局默认值
+ * 即：模型配置留空时回落到全局默认；调用方一般不需要关心模型配置是否存在。
+ *
+ * reasoning_effort 例外：与模型能力强绑定（非推理模型收到会 400），
+ * 仅存在于模型配置（含 extra_params），不参与全局兜底。
+ */
 export interface ChatParams {
   temperature?: number;
   maxTokens?: number;
@@ -119,6 +140,15 @@ export function supportsCustomTemperature(model: string | null): boolean {
   return !needsMaxCompletionTokens(model);
 }
 
+/**
+ * 判断模型是否支持 reasoning_effort 参数。
+ * 与 needsMaxCompletionTokens 同一集合：o1/o3/o4 推理模型 + GPT-5 系列。
+ * 非推理模型发送该参数会返回 400 Unsupported parameter。
+ */
+export function supportsReasoningEffort(model: string | null): boolean {
+  return needsMaxCompletionTokens(model);
+}
+
 async function openaiRequest(
   row: LLMConfigRow,
   messages: ChatMessage[],
@@ -133,7 +163,10 @@ async function openaiRequest(
     ...extra,
   };
   if (supportsCustomTemperature(row.model)) {
-    if (params.temperature !== undefined) body.temperature = params.temperature;
+    // extra_params 显式设置 temperature 时最高优先，不再覆盖
+    if (params.temperature !== undefined && !("temperature" in extra)) {
+      body.temperature = params.temperature;
+    }
   } else {
     // 同时移除 extra_params 中可能配置的 temperature，避免推理模型返回 400。
     delete body.temperature;
@@ -147,6 +180,13 @@ async function openaiRequest(
     } else {
       body.max_tokens = params.maxTokens;
     }
+  }
+  // 推理强度：纯模型配置参数（extra_params 显式设置最高优先）；非推理模型不发送，避免 400
+  if (supportsReasoningEffort(row.model)) {
+    const effort = (extra.reasoning_effort as string | undefined) ?? row.reasoning_effort;
+    if (effort) body.reasoning_effort = effort;
+  } else {
+    delete body.reasoning_effort;
   }
   const response = await fetch(openaiUrl(row.base_url ?? "", "/chat/completions"), {
     method: "POST",
@@ -195,15 +235,19 @@ async function anthropicRequest(
 ): Promise<Response> {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   const turns = messages.filter((m) => m.role !== "system");
+  const extra = row.extra_params ?? {};
   const body: Record<string, unknown> = {
     model: row.model ?? "",
     messages: turns,
-    max_tokens: params.maxTokens ?? row.max_tokens ?? 4096,
+    // 分层：模型配置 max_tokens 优先，调用方（全局默认）兜底；extra_params 展开在最后，显式设置最高优先
+    max_tokens: row.max_tokens ?? params.maxTokens ?? 4096,
     stream,
-    ...(row.extra_params ?? {}),
+    ...extra,
   };
   if (system) body.system = system;
-  if (params.temperature !== undefined) body.temperature = params.temperature;
+  if (params.temperature !== undefined && !("temperature" in extra)) {
+    body.temperature = params.temperature;
+  }
   const response = await fetch(openaiUrl(row.base_url ?? "https://api.anthropic.com", "/v1/messages"), {
     method: "POST",
     headers: {
@@ -264,6 +308,12 @@ async function cozeInvoke(request: NextRequest, messages: ChatMessage[], params:
   return result.content?.toString() ?? "";
 }
 
+// ---- AI 调用日志辅助 ----
+
+function summarizeMessages(messages: ChatMessage[]): string {
+  return messages.map((m) => `[${m.role}] ${m.content.slice(0, 500)}`).join("\n").slice(0, 2000);
+}
+
 // ---- 统一入口 ----
 
 export async function chatStream(
@@ -272,17 +322,53 @@ export async function chatStream(
   params: ChatParams = {}
 ): Promise<{ stream: AsyncGenerator<string>; provider: LLMProvider; modelLabel: string }> {
   const active = await resolveActiveConfig();
+  const startTime = Date.now();
   if (!active) {
-    return { stream: cozeStream(request, messages, params), provider: "coze-default", modelLabel: "平台内置模型" };
+    const modelLabel = "平台内置模型";
+    const stream = cozeStream(request, messages, params);
+    return { stream: wrapStreamWithLogging(stream, "coze-default", modelLabel, messages, startTime), provider: "coze-default", modelLabel };
   }
+  // 分层合并：模型配置字段优先，调用方传入（全局默认）兜底
   const merged: ChatParams = {
-    temperature: params.temperature ?? active.temperature ?? undefined,
-    maxTokens: params.maxTokens ?? active.max_tokens ?? undefined,
+    temperature: active.temperature ?? params.temperature,
+    maxTokens: active.max_tokens ?? params.maxTokens,
   };
-  if (active.provider === "anthropic") {
-    return { stream: anthropicStream(active, messages, merged), provider: active.provider, modelLabel: `${active.name} (${active.model})` };
+  const modelLabel = `${active.name} (${active.model})`;
+  const rawStream = active.provider === "anthropic"
+    ? anthropicStream(active, messages, merged)
+    : openaiStream(active, messages, merged);
+  return { stream: wrapStreamWithLogging(rawStream, active.provider, modelLabel, messages, startTime), provider: active.provider, modelLabel };
+}
+
+/** 包装流式输出，在流结束后记录 AI 调用日志 */
+async function* wrapStreamWithLogging(
+  stream: AsyncGenerator<string>,
+  provider: LLMProvider,
+  modelLabel: string,
+  messages: ChatMessage[],
+  startTime: number
+): AsyncGenerator<string> {
+  let fullResponse = "";
+  let error: string | undefined;
+  try {
+    for await (const chunk of stream) {
+      fullResponse += chunk;
+      yield chunk;
+    }
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+    throw err;
+  } finally {
+    logAiCall({
+      provider,
+      model: modelLabel,
+      messages,
+      response: error ? undefined : fullResponse.slice(0, 2000),
+      latencyMs: Date.now() - startTime,
+      error,
+      stream: true,
+    });
   }
-  return { stream: openaiStream(active, messages, merged), provider: active.provider, modelLabel: `${active.name} (${active.model})` };
 }
 
 export async function chatInvoke(
@@ -291,13 +377,43 @@ export async function chatInvoke(
   params: ChatParams = {}
 ): Promise<string> {
   const active = await resolveActiveConfig();
-  if (!active) return cozeInvoke(request, messages, params);
-  const merged: ChatParams = {
-    temperature: params.temperature ?? active.temperature ?? undefined,
-    maxTokens: params.maxTokens ?? active.max_tokens ?? undefined,
-  };
-  if (active.provider === "anthropic") return anthropicInvoke(active, messages, merged);
-  return openaiInvoke(active, messages, merged);
+  const startTime = Date.now();
+  const modelLabel = active ? `${active.name} (${active.model})` : "平台内置模型";
+  const provider: LLMProvider = active?.provider ?? "coze-default";
+  try {
+    let result: string;
+    if (!active) {
+      result = await cozeInvoke(request, messages, params);
+    } else {
+      // 分层合并：模型配置字段优先，调用方传入（全局默认）兜底
+      const merged: ChatParams = {
+        temperature: active.temperature ?? params.temperature,
+        maxTokens: active.max_tokens ?? params.maxTokens,
+      };
+      result = active.provider === "anthropic"
+        ? await anthropicInvoke(active, messages, merged)
+        : await openaiInvoke(active, messages, merged);
+    }
+    logAiCall({
+      provider,
+      model: modelLabel,
+      messages,
+      response: result.slice(0, 2000),
+      latencyMs: Date.now() - startTime,
+      stream: false,
+    });
+    return result;
+  } catch (err) {
+    logAiCall({
+      provider,
+      model: modelLabel,
+      messages,
+      latencyMs: Date.now() - startTime,
+      error: err instanceof Error ? err.message : String(err),
+      stream: false,
+    });
+    throw err;
+  }
 }
 
 /** 连通性测试：最小化 invoke */

@@ -1,7 +1,8 @@
 // AI 规则生成：基于自然语言/威胁情报生成 ModSecurity SecRule 并校验
+// 走 provider 层多模型调用：模型配置 temperature/max_tokens 优先，此处 0.4 低温仅作任务级兜底
 
 import { NextRequest } from "next/server";
-import { createLLMClient } from "@/lib/llm";
+import { chatInvoke } from "@/lib/llm/provider";
 import { ok, fail } from "@/lib/api";
 import { parseRuleText } from "@/lib/waf/parser";
 
@@ -25,7 +26,6 @@ export async function POST(request: NextRequest) {
     if (!body.description?.trim()) return fail("请描述需要防护的威胁场景");
     const count = Math.min(5, Math.max(1, body.count ?? 2));
 
-    const llm = createLLMClient(request);
     const systemPrompt = [
       "你是 ModSecurity 规则专家，根据用户描述的威胁场景编写可直接部署的 SecRule。",
       SUPPORTED_DOC,
@@ -45,14 +45,14 @@ export async function POST(request: NextRequest) {
 
     let raw: string;
     try {
-      const response = await llm.invoke(
+      raw = (await chatInvoke(
+        request,
         [
           { role: "system", content: systemPrompt },
           { role: "user", content: userPrompt },
         ],
         { temperature: 0.4 }
-      );
-      raw = response.content.trim();
+      )).trim();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // 上游网关拒绝（如提示词含敏感攻击载荷）或服务异常时给出可读提示

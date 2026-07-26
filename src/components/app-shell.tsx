@@ -16,6 +16,7 @@ import {
   Users,
   ShieldCheck,
   LogOut,
+  FileText,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
@@ -35,6 +36,7 @@ const NAV_ITEMS = [
 const ADMIN_NAV_ITEMS = [
   { href: "/users", key: "users", icon: Users },
   { href: "/security-logs", key: "securityLogs", icon: ShieldCheck },
+  { href: "/system-logs", key: "systemLogs", icon: FileText },
 ] as const;
 
 function Brand() {

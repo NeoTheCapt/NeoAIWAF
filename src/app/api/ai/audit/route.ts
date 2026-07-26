@@ -1,8 +1,10 @@
 // AI 审计：分析安全事件，流式生成审计报告并入库
+// 走 provider 层多模型调用：模型配置 temperature/max_tokens 优先，此处 0.3 低温仅作任务级兜底
 
 import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
-import { createLLMClient, sseResponse } from "@/lib/llm";
+import { sseResponse } from "@/lib/llm";
+import { chatStream } from "@/lib/llm/provider";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -79,7 +81,6 @@ export async function POST(request: NextRequest) {
     data: e.matched_data,
   }));
 
-  const llm = createLLMClient(request);
   const systemPrompt = [
     "你是一名资深 Web 安全审计专家，负责分析 WAF 安全事件日志并输出中文审计报告。",
     "报告使用 Markdown，包含以下章节：",
@@ -99,7 +100,8 @@ export async function POST(request: NextRequest) {
   ].join("\n\n");
 
   return sseResponse(async (send) => {
-    const stream = llm.stream(
+    const { stream } = await chatStream(
+      request,
       [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
@@ -107,12 +109,9 @@ export async function POST(request: NextRequest) {
       { temperature: 0.3 }
     );
     let report = "";
-    for await (const chunk of stream) {
-      if (chunk.content) {
-        const text = chunk.content.toString();
-        report += text;
-        send("delta", { text });
-      }
+    for await (const text of stream) {
+      report += text;
+      send("delta", { text });
     }
 
     // 报告入库

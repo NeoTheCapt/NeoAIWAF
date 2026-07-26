@@ -37,11 +37,15 @@ interface LLMConfig {
   model: string | null;
   temperature: number | null;
   max_tokens: number | null;
+  reasoning_effort: string | null;
   is_default: boolean;
   enabled: boolean;
   has_api_key: boolean;
   api_key_masked: string | null;
 }
+
+/** OpenAI 推理模型档位（子集随模型而定）；空 = 不发送，用模型默认 */
+const REASONING_EFFORT_OPTIONS = ["none", "minimal", "low", "medium", "high", "xhigh"] as const;
 
 interface ApiJson<T> {
   success: boolean;
@@ -70,6 +74,7 @@ interface FormState {
   model: string;
   temperature: string;
   max_tokens: string;
+  reasoning_effort: string;
   extra_params: string;
   is_default: boolean;
 }
@@ -80,8 +85,11 @@ const EMPTY_FORM: FormState = {
   base_url: "",
   api_key: "",
   model: "",
-  temperature: "0.5",
+  // 留空 = 继承「AI 助手参数」中的全局默认值；填写则对该模型单独覆盖
+  temperature: "",
   max_tokens: "",
+  // 留空 = 不发送 reasoning_effort，使用模型自身默认档
+  reasoning_effort: "",
   extra_params: "",
   is_default: false,
 };
@@ -121,6 +129,7 @@ export function LLMConfigsCard() {
       model: cfg.model ?? "",
       temperature: cfg.temperature !== null ? String(cfg.temperature) : "",
       max_tokens: cfg.max_tokens !== null ? String(cfg.max_tokens) : "",
+      reasoning_effort: cfg.reasoning_effort ?? "",
       extra_params: "",
       is_default: cfg.is_default,
     });
@@ -153,6 +162,7 @@ export function LLMConfigsCard() {
       model: form.model.trim(),
       temperature: form.temperature.trim() ? Number(form.temperature) : null,
       max_tokens: form.max_tokens.trim() ? Number(form.max_tokens) : null,
+      reasoning_effort: form.reasoning_effort || null,
       extra_params: extraParams,
       is_default: form.is_default,
     };
@@ -385,6 +395,7 @@ export function LLMConfigsCard() {
                   max="2"
                   value={form.temperature}
                   onChange={(e) => setForm({ ...form, temperature: e.target.value })}
+                  placeholder={t.llm.tempGlobalDefault}
                   className="h-8 border-input bg-raised font-mono text-[12.5px]"
                 />
               </div>
@@ -395,11 +406,33 @@ export function LLMConfigsCard() {
                   min="1"
                   value={form.max_tokens}
                   onChange={(e) => setForm({ ...form, max_tokens: e.target.value })}
-                  placeholder={t.llm.tempDefault}
+                  placeholder={t.llm.tempGlobalDefault}
                   className="h-8 border-input bg-raised font-mono text-[12.5px]"
                 />
               </div>
             </div>
+            {form.provider === "openai-compatible" && (
+              <div className="space-y-1.5">
+                <Label className="text-[12.5px]">{t.llm.fieldReasoning}</Label>
+                <Select
+                  value={form.reasoning_effort || "__default__"}
+                  onValueChange={(v) => setForm({ ...form, reasoning_effort: v === "__default__" ? "" : v })}
+                >
+                  <SelectTrigger className="h-8 border-input bg-raised font-mono text-[12.5px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__default__">{t.llm.reasoningDefault}</SelectItem>
+                    {REASONING_EFFORT_OPTIONS.map((opt) => (
+                      <SelectItem key={opt} value={opt} className="font-mono">
+                        {opt}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-[11px] text-mute">{t.llm.reasoningDesc}</p>
+              </div>
+            )}
             <div className="space-y-1.5">
               <Label className="text-[12.5px]">{t.llm.fieldExtra}</Label>
               <Textarea

@@ -54,8 +54,10 @@ export async function POST(request: NextRequest) {
       sessionId = session.id;
     }
 
-    // 上下文：库内历史（最近 30 条）+ 本轮用户消息
-    const historyRows = await getSessionMessages(sessionId);
+    // 上下文：库内历史（可配置条数）+ 本轮用户消息
+    const { loadWafSettings } = await import("@/lib/waf/store");
+    const aiSettings = await loadWafSettings();
+    const historyRows = await getSessionMessages(sessionId, aiSettings.aiContextMessages);
     const history: ChatMessage[] = historyRows.map((m) => ({ role: m.role, content: m.content }));
     history.push({ role: "user", content });
     await appendMessage(sessionId, "user", content);

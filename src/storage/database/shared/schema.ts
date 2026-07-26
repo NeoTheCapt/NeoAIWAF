@@ -259,6 +259,7 @@ export const llmConfigs = pgTable(
     temperature: real("temperature"),
     maxTokens: integer("max_tokens"),
     topP: real("top_p"),
+    reasoningEffort: varchar("reasoning_effort", { length: 16 }), // 推理强度：none|minimal|low|medium|high|xhigh（仅推理模型生效）
     extraParams: jsonb("extra_params"), // 其他 OpenAI 兼容参数（如 presence_penalty 等）
     isDefault: boolean("is_default").notNull().default(false),
     enabled: boolean("enabled").notNull().default(true),
@@ -354,5 +355,23 @@ export const changeLogs = pgTable(
   (table) => [
     index("change_logs_created_at_idx").on(table.createdAt),
     index("change_logs_status_idx").on(table.status),
+  ]
+);
+
+// 系统日志（各等级系统级事件 + AI 接口调用记录）
+export const systemLogs = pgTable(
+  "system_logs",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().default(sql`gen_random_uuid()`),
+    level: varchar("level", { length: 8 }).notNull().default("info"), // debug | info | warn | error
+    category: varchar("category", { length: 32 }).notNull(), // ai | gateway | waf | auth | settings | system
+    message: text("message").notNull(),
+    metadata: jsonb("metadata"), // 附加上下文（AI 请求/响应、错误堆栈等）
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("system_logs_created_at_idx").on(table.createdAt),
+    index("system_logs_level_idx").on(table.level),
+    index("system_logs_category_idx").on(table.category),
   ]
 );

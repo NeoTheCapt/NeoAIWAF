@@ -4,7 +4,7 @@ import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
 import { invalidateLLMConfigCache, testConnection, type LLMConfigRow } from "@/lib/llm/provider";
-import { serializeConfig } from "@/app/api/llm-configs/route";
+import { serializeConfig, normalizeReasoningEffort } from "@/app/api/llm-configs/route";
 import { requireAdmin, isGuardFail } from "@/lib/auth/guard";
 
 export const runtime = "nodejs";
@@ -24,6 +24,11 @@ export async function PATCH(request: NextRequest, context: Ctx) {
   if (typeof body.api_key === "string") patch.api_key = body.api_key || null;
   if (typeof body.temperature === "number" || body.temperature === null) patch.temperature = body.temperature;
   if (typeof body.max_tokens === "number" || body.max_tokens === null) patch.max_tokens = body.max_tokens;
+  if ("reasoning_effort" in body) {
+    const effort = normalizeReasoningEffort(body.reasoning_effort);
+    if (effort !== null && typeof effort === "object") return fail(effort.error);
+    patch.reasoning_effort = effort;
+  }
   if (body.extra_params && typeof body.extra_params === "object") patch.extra_params = body.extra_params;
   if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
   patch.updated_at = new Date().toISOString();
