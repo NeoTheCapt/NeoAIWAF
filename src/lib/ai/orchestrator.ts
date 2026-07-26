@@ -2,7 +2,8 @@
 
 import { randomUUID } from "node:crypto";
 import type { NextRequest } from "next/server";
-import { chatInvoke, type ChatMessage } from "@/lib/llm/provider";
+import { chatInvoke, type ChatMessage, type ChatParams } from "@/lib/llm/provider";
+import { loadWafSettings } from "@/lib/waf/store";
 import {
   TOOL_DEFINITIONS,
   applyWriteTool,
@@ -160,12 +161,20 @@ export async function* runOrchestration(
   history: ChatMessage[],
   userId?: string,
 ): AsyncGenerator<ChatEvent> {
-  const messages: ChatMessage[] = [{ role: "system", content: buildSystemPrompt() }, ...history];
+  // 从平台设置读取 AI 编排参数
+  const aiSettings = await loadWafSettings();
+  const maxRounds = aiSettings.aiMaxToolRounds;
+  const chatParams: ChatParams = {
+    maxTokens: aiSettings.aiMaxTokens,
+    temperature: aiSettings.aiTemperature,
+  };
+  const systemPrompt = aiSettings.aiSystemPrompt || buildSystemPrompt();
+  const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }, ...history];
 
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+  for (let round = 0; round < maxRounds; round++) {
     let assistantText: string;
     try {
-      assistantText = await chatInvoke(request, messages, { temperature: 0.3 });
+      assistantText = await chatInvoke(request, messages, chatParams);
     } catch (err) {
       yield { type: "error", message: `模型调用失败：${err instanceof Error ? err.message : "未知错误"}` };
       return;
@@ -249,7 +258,8 @@ export async function* resumeAfterConfirmation(
 
   if (!approved) {
     messages.push({ role: "user", content: `用户拒绝了写操作「${pending.prepared.summary}」，请不要执行，向用户简要确认已取消。` });
-    const text = await chatInvoke(request, messages, { temperature: 0.3 });
+    const aiSettings = await loadWafSettings();
+    const text = await chatInvoke(request, messages, { temperature: aiSettings.aiTemperature, maxTokens: aiSettings.aiMaxTokens });
     for await (const piece of replayText(text)) yield { type: "delta", content: piece };
     yield { type: "done" };
     return;
@@ -273,7 +283,8 @@ export async function* resumeAfterConfirmation(
   });
 
   try {
-    const text = await chatInvoke(request, messages, { temperature: 0.3 });
+    const aiSettings = await loadWafSettings();
+    const text = await chatInvoke(request, messages, { temperature: aiSettings.aiTemperature, maxTokens: aiSettings.aiMaxTokens });
     for await (const piece of replayText(text)) yield { type: "delta", content: piece };
   } catch (err) {
     yield { type: "error", message: `模型总结失败：${err instanceof Error ? err.message : "未知错误"}` };

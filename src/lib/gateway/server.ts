@@ -34,7 +34,7 @@ import {
 import { buildArgs, evaluateRequest } from "@/lib/waf/engine";
 import { writeWafLog } from "@/lib/waf/log";
 import { lookupGeoIp, getGeoIpStatus } from "@/lib/waf/geoip";
-import { blockPage } from "@/lib/waf/block-page";
+import { blockPage, maintenancePage } from "@/lib/waf/block-page";
 import type { ProtectedApp, RuleMatch, WafRequestContext } from "@/lib/waf/types";
 
 export const GATEWAY_PORT = Number(process.env.WAF_GATEWAY_PORT || 5100);
@@ -273,19 +273,22 @@ async function evaluateAccessDeny(
   headers: Record<string, string>,
   requestId: string,
 ): Promise<AccessDeny | null> {
+  const settings = await loadWafSettings();
+  const customBlock = settings.blockPageHtml || undefined;
+  const customMaint = settings.maintenancePageHtml || undefined;
+
   if (app.maintenance?.enabled) {
-    const message = app.maintenance.message?.trim() || "系统维护中，请稍后重试";
     return {
       status: 503,
-      body: blockPage(requestId, message, null),
+      body: maintenancePage(app.name, customMaint),
       ruleName: "维护模式",
-      matchedData: message,
+      matchedData: app.maintenance.message?.trim() || "系统维护中，请稍后重试",
     };
   }
   if (checkIpAcl(app.ip_acl, clientIp) === "deny") {
     return {
       status: 403,
-      body: blockPage(requestId, "您的来源 IP 不在允许访问的范围内", null),
+      body: blockPage(requestId, "您的来源 IP 不在允许访问的范围内", null, customBlock),
       ruleName: "IP 访问控制",
       matchedData: clientIp,
     };
@@ -293,7 +296,7 @@ async function evaluateAccessDeny(
   if (!(await verifyBasicAuth(app.basic_auth, headers["authorization"]))) {
     return {
       status: 401,
-      body: blockPage(requestId, "此应用受 Basic Auth 保护，请提供有效凭据", null),
+      body: blockPage(requestId, "此应用受 Basic Auth 保护，请提供有效凭据", null, customBlock),
       ruleName: "Basic Auth 认证",
       matchedData: null,
       headers: { "www-authenticate": basicAuthChallenge(app.basic_auth) },
@@ -445,7 +448,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       latencyMs: Date.now() - startedAt,
       ...logFieldsFor(app, headers, bodyText, clientIp),
     });
-    sendHtml(res, blockStatus, blockPage(requestId, firstMatch?.msg ?? "未知规则", firstMatch?.ruleId ?? 0), {
+    const wafSettings = await loadWafSettings();
+    sendHtml(res, blockStatus, blockPage(requestId, firstMatch?.msg ?? "未知规则", firstMatch?.ruleId ?? 0, wafSettings.blockPageHtml || undefined), {
       "x-waf-request-id": requestId,
     });
     return;
@@ -671,6 +675,7 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
   // ---- 拦截（防护模式命中） ----
   if (blocked && !isDetectionMode) {
     await writeWafLog({ ...logBase, action: "blocked", statusCode: blockStatus });
+    const wafSettings = await loadWafSettings();
     sendJson(res, 200, {
       decision: "block",
       request_id: requestId,
@@ -678,7 +683,7 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
         status: blockStatus,
         rule_id: firstMatch?.ruleId ?? 0,
         msg: firstMatch?.msg ?? "未知规则",
-        html: blockPage(requestId, firstMatch?.msg ?? "未知规则", firstMatch?.ruleId ?? 0),
+        html: blockPage(requestId, firstMatch?.msg ?? "未知规则", firstMatch?.ruleId ?? 0, wafSettings.blockPageHtml || undefined),
       },
     });
     return;

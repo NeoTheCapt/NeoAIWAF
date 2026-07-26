@@ -19,6 +19,8 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { LLMConfigsCard } from "@/components/waf/llm-configs-card";
 import { GeoipCard } from "./geoip-card";
+import { CustomPagesCard } from "./custom-pages-card";
+import { AiParamsCard } from "./ai-params-card";
 import { useI18n } from "@/lib/i18n";
 
 interface SettingsState {
@@ -28,6 +30,7 @@ interface SettingsState {
   ai_audit_enabled: boolean;
   log_retention_days: number;
   chat_retention_days: number;
+  [key: string]: unknown;
 }
 
 interface ApiJson<T> {
@@ -255,6 +258,12 @@ export default function SettingsPage() {
 
         {/* GeoIP */}
         <GeoipCard />
+
+        {/* AI 参数 */}
+        <AiParamsCard settings={settings} setSettings={setSettings} saveKey={saveKey} />
+
+        {/* 自定义页面 */}
+        <CustomPagesCard settings={settings} setSettings={setSettings} saveKey={saveKey} />
       </div>
     </div>
   );

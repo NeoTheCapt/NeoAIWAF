@@ -144,6 +144,22 @@ export interface WafSettings {
   anomalyThreshold: number;
   aiAuditEnabled: boolean;
   logRetentionDays: number;
+  /** 自定义拦截页 HTML 模板（含 {{request_id}} {{rule_id}} {{rule_name}} 占位符），空值用内置默认 */
+  blockPageHtml: string;
+  /** 自定义维护模式页面 HTML 模板（含 {{app_name}} 占位符），空值用内置默认 */
+  maintenancePageHtml: string;
+  /** AI 助手最大工具调用轮数 */
+  aiMaxToolRounds: number;
+  /** AI 助手温度参数 */
+  aiTemperature: number;
+  /** AI 助手最大输出 token 数 */
+  aiMaxTokens: number;
+  /** AI 助手加载的上下文消息条数 */
+  aiContextMessages: number;
+  /** AI 助手自定义系统提示词（为空用内置默认） */
+  aiSystemPrompt: string;
+  /** AI 会话保留天数（0=永久） */
+  chatRetentionDays: number;
 }
 
 let settingsCache: { settings: WafSettings; loadedAt: number } | null = null;
@@ -155,6 +171,14 @@ const DEFAULT_SETTINGS: WafSettings = {
   anomalyThreshold: 5,
   aiAuditEnabled: true,
   logRetentionDays: 30,
+  blockPageHtml: "",
+  maintenancePageHtml: "",
+  aiMaxToolRounds: 8,
+  aiTemperature: 0.3,
+  aiMaxTokens: 4096,
+  aiContextMessages: 30,
+  aiSystemPrompt: "",
+  chatRetentionDays: 7,
 };
 
 /** 加载平台设置（带短 TTL 缓存，reload 时即时失效） */
@@ -170,12 +194,28 @@ export async function loadWafSettings(): Promise<WafSettings> {
   for (const row of (data ?? []) as Array<{ key: string; value: unknown }>) {
     map.set(row.key, row.value);
   }
+  const str = (key: string, fallback: string): string => {
+    const v = map.get(key);
+    return typeof v === "string" ? v : fallback;
+  };
+  const num = (key: string, fallback: number): number => {
+    const v = Number(map.get(key));
+    return Number.isFinite(v) && v > 0 ? v : fallback;
+  };
   const settings: WafSettings = {
     engineMode: map.get("engine_mode") === "off" ? "off" : "on",
-    paranoiaLevel: Number(map.get("paranoia_level") ?? DEFAULT_SETTINGS.paranoiaLevel) || DEFAULT_SETTINGS.paranoiaLevel,
-    anomalyThreshold: Number(map.get("anomaly_threshold") ?? DEFAULT_SETTINGS.anomalyThreshold) || DEFAULT_SETTINGS.anomalyThreshold,
+    paranoiaLevel: num("paranoia_level", DEFAULT_SETTINGS.paranoiaLevel),
+    anomalyThreshold: num("anomaly_threshold", DEFAULT_SETTINGS.anomalyThreshold),
     aiAuditEnabled: map.get("ai_audit_enabled") !== false,
-    logRetentionDays: Number(map.get("log_retention_days") ?? DEFAULT_SETTINGS.logRetentionDays) || DEFAULT_SETTINGS.logRetentionDays,
+    logRetentionDays: num("log_retention_days", DEFAULT_SETTINGS.logRetentionDays),
+    blockPageHtml: str("block_page_html", DEFAULT_SETTINGS.blockPageHtml),
+    maintenancePageHtml: str("maintenance_page_html", DEFAULT_SETTINGS.maintenancePageHtml),
+    aiMaxToolRounds: num("ai_max_tool_rounds", DEFAULT_SETTINGS.aiMaxToolRounds),
+    aiTemperature: (() => { const v = Number(map.get("ai_temperature")); return Number.isFinite(v) && v >= 0 && v <= 2 ? v : DEFAULT_SETTINGS.aiTemperature; })(),
+    aiMaxTokens: num("ai_max_tokens", DEFAULT_SETTINGS.aiMaxTokens),
+    aiContextMessages: num("ai_context_messages", DEFAULT_SETTINGS.aiContextMessages),
+    aiSystemPrompt: str("ai_system_prompt", DEFAULT_SETTINGS.aiSystemPrompt),
+    chatRetentionDays: (() => { const v = Number(map.get("chat_retention_days")); return Number.isFinite(v) && v >= 0 ? v : DEFAULT_SETTINGS.chatRetentionDays; })(),
   };
   settingsCache = { settings, loadedAt: Date.now() };
   return settings;
