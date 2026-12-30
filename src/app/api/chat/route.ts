@@ -5,7 +5,8 @@
 
 import { NextRequest } from "next/server";
 import type { ChatMessage } from "@/lib/llm/provider";
-import { encodeEvent, runOrchestration, type ChatEvent } from "@/lib/ai/orchestrator";
+import { chatResponse } from "@/lib/ai/chat-events";
+import { runOrchestration } from "@/lib/ai/orchestrator";
 import { resolveAuth } from "@/lib/auth/guard";
 import {
   appendMessage,
@@ -32,7 +33,7 @@ export async function POST(request: NextRequest) {
 
     // 兼容旧模式：仅传 messages 数组（不落库）
     if (!body.message && Array.isArray(body.messages)) {
-      return streamLegacy(request, body.messages);
+      return streamLegacy(request, body.messages, userId);
     }
 
     const content = (body.message ?? "").trim();
@@ -62,40 +63,9 @@ export async function POST(request: NextRequest) {
     history.push({ role: "user", content });
     await appendMessage(sessionId, "user", content);
 
-    const sid = sessionId;
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        const encoder = new TextEncoder();
-        const emit = (event: ChatEvent) => controller.enqueue(encoder.encode(encodeEvent(event)));
-        let assistantText = "";
-        try {
-          emit({ type: "session", session_id: sid });
-          for await (const event of runOrchestration(request, history, userId)) {
-            if (event.type === "delta") assistantText += event.content;
-            emit(event);
-          }
-          // 挂起确认时 assistantText 为空，总结在 /api/chat/confirm 续跑后落库
-          if (assistantText.trim()) {
-            await appendMessage(sid, "assistant", assistantText.trim());
-          }
-        } catch (err) {
-          emit({
-            type: "error",
-            message: err instanceof Error ? err.message : "对话编排失败",
-          });
-        } finally {
-          controller.close();
-        }
-      },
-    });
-
-    return new Response(stream, {
-      headers: {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-      },
+    return chatResponse(runOrchestration(request, history, userId), {
+      sessionId,
+      save: (text) => appendMessage(sessionId, "assistant", text),
     });
   } catch (err) {
     return Response.json(
@@ -106,7 +76,7 @@ export async function POST(request: NextRequest) {
 }
 
 /** 旧协议兼容：前端直传 messages 数组，不落库 */
-function streamLegacy(request: NextRequest, raw: unknown[]): Response {
+function streamLegacy(request: NextRequest, raw: unknown[], userId: string): Response {
   const messages: ChatMessage[] = raw
     .filter((m): m is { role: string; content: string } =>
       typeof m === "object" && m !== null &&
@@ -117,30 +87,5 @@ function streamLegacy(request: NextRequest, raw: unknown[]): Response {
       m.role === "system" || m.role === "user" || m.role === "assistant")
     .slice(-30);
 
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const encoder = new TextEncoder();
-      try {
-        for await (const event of runOrchestration(request, messages)) {
-          controller.enqueue(encoder.encode(encodeEvent(event)));
-        }
-      } catch (err) {
-        controller.enqueue(encoder.encode(encodeEvent({
-          type: "error",
-          message: err instanceof Error ? err.message : "对话编排失败",
-        })));
-      } finally {
-        controller.close();
-      }
-    },
-  });
-
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    },
-  });
+  return chatResponse(runOrchestration(request, messages, userId));
 }

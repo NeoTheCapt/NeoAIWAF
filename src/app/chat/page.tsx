@@ -33,6 +33,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { consumeChat, type ChatEvent } from "@/lib/ai/chat-events";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/lib/i18n";
 
@@ -61,20 +62,6 @@ interface Message {
   activities?: ToolActivity[];
   confirmation?: ConfirmationRequest;
   changes?: ChangeRecord[];
-}
-
-interface ChatEvent {
-  type: "session" | "delta" | "tool" | "confirmation_required" | "change_applied" | "done" | "error";
-  session_id?: string;
-  content?: string;
-  name?: string;
-  status?: "running" | "done" | "error";
-  confirmation_id?: string;
-  tool?: string;
-  summary?: string;
-  args?: Record<string, unknown>;
-  change_id?: string;
-  message?: string;
 }
 
 interface SessionItem {
@@ -118,6 +105,8 @@ function ChatPageInner() {
   const [deleting, setDeleting] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const listRef = useRef<AbortController | null>(null);
+  const [selecting, setSelecting] = useState(false);
   const searchParams = useSearchParams();
   const autoSentRef = useRef(false);
 
@@ -126,10 +115,13 @@ function ChatPageInner() {
   }, [messages]);
 
   async function loadSessions() {
+    listRef.current?.abort();
+    const controller = new AbortController();
+    listRef.current = controller;
     try {
-      const res = await fetch("/api/chat/sessions");
+      const res = await fetch("/api/chat/sessions", { signal: controller.signal });
       const json = (await res.json()) as { success?: boolean; data?: { items: SessionItem[] } };
-      if (json.success && json.data) setSessions(json.data.items);
+      if (!controller.signal.aborted && json.success && json.data) setSessions(json.data.items);
     } catch {
       // 会话列表加载失败不阻断主流程
     }
@@ -137,38 +129,56 @@ function ChatPageInner() {
 
   useEffect(() => {
     void loadSessions();
+    return () => {
+      listRef.current?.abort();
+      abortRef.current?.abort();
+    };
   }, []);
 
   /** 支持外部跳转携带 ?prompt=（如日志研判交接、审计页入口）自动发送一次 */
   useEffect(() => {
     const preset = searchParams.get("prompt");
-    if (preset && !autoSentRef.current) {
+    if (!preset || autoSentRef.current) return;
+    const timer = setTimeout(() => {
       autoSentRef.current = true;
       void send(preset);
-    }
+    }, 0);
+    return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
 
   async function selectSession(id: string) {
-    if (streaming) abortRef.current?.abort();
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setStreaming(false);
+    setSelecting(true);
     setSessionSheetOpen(false);
     try {
-      const res = await fetch(`/api/chat/sessions/${id}`);
+      const res = await fetch(`/api/chat/sessions/${id}`, { signal: controller.signal });
       const json = (await res.json()) as {
         success?: boolean;
         data?: { messages: { role: "user" | "assistant"; content: string }[] };
         error?: string;
       };
       if (!res.ok || !json.success || !json.data) throw new Error(json.error ?? `HTTP ${res.status}`);
+      if (controller.signal.aborted) return;
       setSessionId(id);
       setMessages(json.data.messages.map((m) => ({ role: m.role, content: m.content })));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t.chat.sessionLoadFailed);
+      if (!controller.signal.aborted) toast.error(err instanceof Error ? err.message : t.chat.sessionLoadFailed);
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setSelecting(false);
+      }
     }
   }
 
   function newSession() {
     abortRef.current?.abort();
+    abortRef.current = null;
+    setSelecting(false);
     setSessionId(null);
     setMessages([]);
     setInput("");
@@ -185,7 +195,9 @@ function ChatPageInner() {
       if (!res.ok || !json.success) throw new Error(json.error ?? `HTTP ${res.status}`);
       toast.success(t.chat.sessionDeleted);
       if (sessionId === deleteTarget.id) newSession();
+      listRef.current?.abort();
       setSessions((prev) => prev.filter((s) => s.id !== deleteTarget.id));
+      void loadSessions();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.chat.opFailed);
     } finally {
@@ -206,8 +218,8 @@ function ChatPageInner() {
   function handleEvent(event: ChatEvent): void {
     if (event.type === "session" && event.session_id) {
       // 后端自动创建的会话：记录 id 并刷新列表（标题由首条消息生成）
-      setSessionId((prev) => prev ?? (event.session_id as string));
-      void loadSessions();
+      setSessionId(event.session_id);
+      if (!sessionId) void loadSessions();
     } else if (event.type === "delta" && event.content) {
       const delta = event.content;
       patchLastAssistant((m) => ({ ...m, content: m.content + delta }));
@@ -227,8 +239,8 @@ function ChatPageInner() {
       patchLastAssistant((m) => ({
         ...m,
         confirmation: {
-          id: event.confirmation_id as string,
-          tool: event.tool as string,
+          id: event.confirmation_id,
+          tool: event.tool,
           summary: event.summary ?? t.chat.confirmFallback,
         },
       }));
@@ -236,131 +248,78 @@ function ChatPageInner() {
       patchLastAssistant((m) => ({
         ...m,
         confirmation: m.confirmation ? { ...m.confirmation, resolved: "approved" } : undefined,
-        changes: [...(m.changes ?? []), { changeId: event.change_id as string, summary: event.summary ?? "" }],
+        changes: [...(m.changes ?? []), { changeId: event.change_id, summary: event.summary ?? "" }],
       }));
-    } else if (event.type === "error") {
-      throw new Error(event.message ?? t.chat.generateFailed);
     }
   }
 
-  async function consumeStream(res: Response): Promise<void> {
-    if (!res.ok || !res.body) {
-      const json = (await res.json().catch(() => null)) as { error?: string } | null;
-      throw new Error(json?.error ?? `HTTP ${res.status}`);
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const events = buffer.split("\n\n");
-      buffer = events.pop() ?? "";
-      for (const evt of events) {
-        const dataLine = evt.split("\n").find((l) => l.startsWith("data:"));
-        if (!dataLine) continue;
-        try {
-          handleEvent(JSON.parse(dataLine.slice(5).trim()) as ChatEvent);
-        } catch (e) {
-          if (e instanceof SyntaxError) continue;
-          throw e;
-        }
-      }
-    }
-  }
-
-  async function send(text?: string) {
-    const content = (text ?? input).trim();
-    if (!content || streaming) return;
-    setInput("");
-    const history: Message[] = [...messages, { role: "user", content }];
-    setMessages([...history, { role: "assistant", content: "" }]);
-    setStreaming(true);
-
+  async function requestChat(path: string, payload: object, onAccepted?: () => void) {
     const controller = new AbortController();
     abortRef.current = controller;
+    setStreaming(true);
     try {
-      const res = await fetch("/api/chat", {
+      const res = await fetch(path, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          session_id: sessionId ?? undefined,
-          message: content,
-        }),
+        body: JSON.stringify({ ...payload, session_id: sessionId ?? undefined }),
         signal: controller.signal,
       });
-      await consumeStream(res);
+      if (res.ok && !controller.signal.aborted) onAccepted?.();
+      await consumeChat(res, handleEvent, t.chat.interrupted, controller.signal);
     } catch (err) {
-      if (!(err instanceof DOMException && err.name === "AbortError")) {
-        toast.error(err instanceof Error ? err.message : t.chat.chatFailed);
-        patchLastAssistant((m) =>
-          m.content ? m : { ...m, content: t.chat.answerFailed }
-        );
-      }
+      if (controller.signal.aborted) return;
+      toast.error(err instanceof Error ? err.message : t.chat.chatFailed);
+      patchLastAssistant((m) => ({
+        ...m,
+        content: m.content || (m.confirmation || m.changes?.length ? "" : t.chat.answerFailed),
+        activities: m.activities?.map((a) => a.status === "running" ? { ...a, status: "error" } : a),
+      }));
     } finally {
-      setStreaming(false);
-      abortRef.current = null;
+      if (abortRef.current === controller && !controller.signal.aborted) {
+        abortRef.current = null;
+        setStreaming(false);
+        void loadSessions();
+      }
     }
   }
 
-  async function resolveConfirmation(approved: boolean) {
-    const last = messages[messages.length - 1];
-    const confirmation = last?.confirmation;
-    if (!confirmation || streaming) return;
-    if (!approved) {
-      patchLastAssistant((m) =>
-        m.confirmation ? { ...m, confirmation: { ...m.confirmation, resolved: "rejected" } } : m
-      );
-    }
-    setStreaming(true);
-    const controller = new AbortController();
-    abortRef.current = controller;
-    try {
-      const res = await fetch("/api/chat/confirm", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ confirmation_id: confirmation.id, approved, session_id: sessionId ?? undefined }),
-        signal: controller.signal,
-      });
-      await consumeStream(res);
+  function send(text?: string) {
+    const content = (text ?? input).trim();
+    if (!content || abortRef.current) return;
+    setInput("");
+    setMessages((prev) => [...prev, { role: "user", content }, { role: "assistant", content: "" }]);
+    void requestChat("/api/chat", { message: content });
+  }
+
+  function resolveConfirmation(approved: boolean) {
+    const confirmation = messages.at(-1)?.confirmation;
+    if (!confirmation || confirmation.resolved || abortRef.current) return;
+    void requestChat("/api/chat/confirm", { confirmation_id: confirmation.id, approved }, () => {
       if (!approved) {
         patchLastAssistant((m) =>
           m.confirmation ? { ...m, confirmation: { ...m.confirmation, resolved: "rejected" } } : m
         );
       }
-    } catch (err) {
-      if (!(err instanceof DOMException && err.name === "AbortError")) {
-        toast.error(err instanceof Error ? err.message : t.chat.opFailed);
-      }
-    } finally {
-      setStreaming(false);
-      abortRef.current = null;
-    }
+    });
   }
 
   async function rollbackChange(changeId: string) {
-    patchLastAssistant((m) => ({
-      ...m,
-      changes: (m.changes ?? []).map((c) => (c.changeId === changeId ? { ...c, rolling: true } : c)),
-    }));
+    function updateChange(patch: Partial<ChangeRecord>) {
+      setMessages((prev) => prev.map((m) => {
+        if (!m.changes?.some((c) => c.changeId === changeId)) return m;
+        return { ...m, changes: m.changes.map((c) => c.changeId === changeId ? { ...c, ...patch } : c) };
+      }));
+    }
+    updateChange({ rolling: true });
     try {
       const res = await fetch(`/api/changes/${changeId}/rollback`, { method: "POST" });
       const json = (await res.json()) as { success?: boolean; error?: string };
       if (!res.ok || !json.success) throw new Error(json.error ?? `HTTP ${res.status}`);
       toast.success(t.chat.rolledBackToast);
-      patchLastAssistant((m) => ({
-        ...m,
-        changes: (m.changes ?? []).map((c) =>
-          c.changeId === changeId ? { ...c, rolledBack: true, rolling: false } : c
-        ),
-      }));
+      updateChange({ rolling: false, rolledBack: true });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.chat.rollbackFailed);
-      patchLastAssistant((m) => ({
-        ...m,
-        changes: (m.changes ?? []).map((c) => (c.changeId === changeId ? { ...c, rolling: false } : c)),
-      }));
+      updateChange({ rolling: false });
     }
   }
 
@@ -407,6 +366,7 @@ function ChatPageInner() {
                   </div>
                 </button>
                 <button
+                  disabled={selecting}
                   onClick={() => setDeleteTarget(s)}
                   className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-danger group-hover:opacity-100"
                   aria-label={t.common.delete}
@@ -552,10 +512,11 @@ function ChatPageInner() {
                           {m.confirmation.resolved === "rejected" && (
                             <div className="mt-2 font-mono text-[10.5px] uppercase tracking-widest text-muted-foreground">{t.chat.rejected}</div>
                           )}
-                          {!m.confirmation.resolved && (
+                          {!m.confirmation.resolved && i === messages.length - 1 && (
                             <div className="mt-2.5 flex gap-2">
                               <Button
                                 size="sm"
+                                disabled={streaming || selecting}
                                 onClick={() => resolveConfirmation(true)}
                                 className="h-7 bg-phosphor text-[12px] text-black hover:bg-phosphor/90"
                               >
@@ -565,6 +526,7 @@ function ChatPageInner() {
                               <Button
                                 size="sm"
                                 variant="outline"
+                                disabled={streaming || selecting}
                                 onClick={() => resolveConfirmation(false)}
                                 className="h-7 border-danger/40 bg-transparent text-[12px] text-danger hover:bg-danger/10"
                               >
@@ -635,7 +597,7 @@ function ChatPageInner() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     send();
                   }
@@ -646,7 +608,7 @@ function ChatPageInner() {
               />
               <Button
                 onClick={() => send()}
-                disabled={streaming || !input.trim()}
+                disabled={streaming || selecting || !input.trim()}
                 className="h-10 bg-phosphor px-4 text-black hover:bg-phosphor/90"
               >
                 {streaming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
@@ -657,7 +619,7 @@ function ChatPageInner() {
       </div>
 
       {/* 删除会话确认 */}
-      <AlertDialog open={!!deleteTarget} onOpenChange={(open) => !open && setDeleteTarget(null)}>
+      <AlertDialog open={!!deleteTarget} onOpenChange={(open) => !open && !deleting && setDeleteTarget(null)}>
         <AlertDialogContent className="border-border bg-card">
           <AlertDialogHeader>
             <AlertDialogTitle className="text-[15px]">{t.chat.deleteSessionTitle}</AlertDialogTitle>
@@ -666,9 +628,9 @@ function ChatPageInner() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="border-border bg-transparent">{t.common.cancel}</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleting} className="border-border bg-transparent">{t.common.cancel}</AlertDialogCancel>
             <AlertDialogAction
-              onClick={removeSession}
+              onClick={(event) => { event.preventDefault(); void removeSession(); }}
               disabled={deleting}
               className="bg-danger text-white hover:bg-danger/90"
             >

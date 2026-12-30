@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState, useCallback, Suspense } from "react";
+import { useEffect, useState, Suspense } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { Download, Search, ChevronLeft, ChevronRight, Bot, ShieldAlert, ShieldX, ShieldCheck, Columns3, RefreshCw } from "lucide-react";
+import { useAuth } from "@/lib/auth/client";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/waf/page-header";
 import { SeverityBadge, ActionBadge, categoryLabel } from "@/components/waf/badges";
@@ -111,6 +112,10 @@ const VERDICT_CLS: Record<string, string> = {
 };
 
 function LogsPageInner() {
+  const { profile } = useAuth();
+  const [revision, setRevision] = useState(0);
+  const [loadError, setLoadError] = useState(false);
+  const refresh = () => setRevision((current) => current + 1);
   const { t, fmt } = useI18n();
   const VERDICT_LABEL: Record<string, string> = {
     false_positive: t.verdict.false_positive,
@@ -183,25 +188,41 @@ function LogsPageInner() {
     return m[key];
   };
 
-  const load = useCallback(async () => {
-    setItems(null);
-    const sp = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
-    for (const [k, v] of Object.entries(filters)) {
-      if (v) sp.set(k, v);
-    }
-    const res = await fetch(`/api/logs?${sp.toString()}`, { cache: "no-store" });
-    const json = (await res.json()) as ApiJson<{ items: LogItem[]; total: number }>;
-    if (json.success && json.data) {
-      setItems(json.data.items);
-      setTotal(json.data.total);
-    } else {
-      toast.error(json.error ?? t.logs.loadFailed);
-    }
-  }, [page, filters]);
+  const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString();
 
   useEffect(() => {
-    load();
-  }, [load]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    setItems(null);
+    setLoadError(false);
+
+    async function load() {
+      const sp = new URLSearchParams(query);
+      sp.set("page", String(page));
+      sp.set("page_size", String(pageSize));
+      try {
+        const res = await fetch(`/api/logs?${sp}`, { cache: "no-store", signal });
+        const json = (await res.json()) as ApiJson<{ items: LogItem[]; total: number }>;
+        if (signal.aborted) return;
+        if (!res.ok || !json.success || !json.data) throw new Error(t.logs.loadFailed);
+        const lastPage = Math.max(1, Math.ceil(json.data.total / pageSize));
+        if (page > lastPage) {
+          setPage(lastPage);
+          return;
+        }
+        setItems(json.data.items);
+        setTotal(json.data.total);
+      } catch {
+        if (signal.aborted) return;
+        setItems([]);
+        setTotal(0);
+        setLoadError(true);
+      }
+    }
+
+    void load();
+    return () => controller.abort();
+  }, [page, query, revision, t.logs.loadFailed]);
 
   useEffect(() => {
     fetch("/api/apps", { cache: "no-store" })
@@ -215,11 +236,7 @@ function LogsPageInner() {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   function exportCsv() {
-    const sp = new URLSearchParams();
-    for (const [k, v] of Object.entries(filters)) {
-      if (v) sp.set(k, v);
-    }
-    const url = `/api/logs/export?${sp.toString()}`;
+    const url = `/api/logs/export?${query}`;
     downloadFile(url, `waf-logs-${new Date().toISOString().slice(0, 10)}.csv`).catch(() =>
       toast.error(t.logs.exportFailed)
     );
@@ -238,8 +255,8 @@ function LogsPageInner() {
       const json = (await res.json()) as ApiJson<{ verdict: string | null }>;
       if (!res.ok || !json.success) throw new Error(json.error ?? `HTTP ${res.status}`);
       const updated = { ...detail, verdict: json.data?.verdict ?? null };
-      setDetail(updated);
-      setItems((prev) => prev?.map((l) => (l.id === detail.id ? updated : l)) ?? prev);
+      setDetail((current) => current?.id === updated.id ? updated : current);
+      refresh();
       toast.success(next ? fmt(t.logs.markedToast, { label: VERDICT_LABEL[next] }) : t.logs.clearedToast);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.logs.markFailed);
@@ -301,22 +318,24 @@ function LogsPageInner() {
         <Button
           variant="outline"
           size="sm"
-          onClick={() => load()}
+          onClick={refresh}
           disabled={items === null}
           className="border-border bg-transparent text-muted-foreground hover:text-foreground"
         >
           <RefreshCw className={`mr-1 h-3.5 w-3.5 ${items === null ? "animate-spin" : ""}`} />
           {t.logs.refresh}
         </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={exportCsv}
-          className="border-border bg-transparent text-muted-foreground hover:text-foreground"
-        >
-          <Download className="mr-1 h-3.5 w-3.5" />
-          {t.logs.exportCsv}
-        </Button>
+        {profile && profile.role === "admin" && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={exportCsv}
+            className="border-border bg-transparent text-muted-foreground hover:text-foreground"
+          >
+            <Download className="mr-1 h-3.5 w-3.5" />
+            {t.logs.exportCsv}
+          </Button>
+        )}
       </PageHeader>
 
       {/* 过滤栏 */}
@@ -446,7 +465,7 @@ function LogsPageInner() {
             </div>
           ) : items.length === 0 ? (
             <div className="flex h-40 items-center justify-center text-[13px] text-muted-foreground">
-              {t.logs.empty}
+              {loadError ? t.logs.loadFailed : t.logs.empty}
             </div>
           ) : (
             <>

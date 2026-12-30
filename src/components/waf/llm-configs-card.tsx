@@ -2,7 +2,7 @@
 
 // AI 模型配置卡片：多 Provider（OpenAI 兼容 / Anthropic）管理、连接测试、默认切换
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Cable, Loader2, Pencil, Plus, Star, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -102,17 +102,52 @@ export function LLMConfigsCard() {
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
 
+  const [loadFailed, setLoadFailed] = useState(false);
+  const latestLoad = useRef<AbortController | null>(null);
+
   const load = useCallback(async () => {
-    const res = await fetch("/api/llm-configs", { cache: "no-store" });
-    const json = (await res.json()) as ApiJson<LLMConfig[]>;
-    if (json.success && json.data) setConfigs(json.data);
-    else toast.error(json.error ?? t.llm.loadFailed);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    latestLoad.current?.abort();
+    const controller = new AbortController();
+    latestLoad.current = controller;
+    const { signal } = controller;
+    setLoadFailed(false);
+    try {
+      const res = await fetch("/api/llm-configs", { cache: "no-store", signal });
+      const json = (await res.json()) as ApiJson<LLMConfig[]>;
+      if (signal.aborted) return;
+      if (!res.ok || !json.success || !json.data) {
+        setLoadFailed(true);
+        return;
+      }
+      setConfigs(json.data);
+    } catch {
+      if (!signal.aborted) setLoadFailed(true);
+    }
   }, []);
 
   useEffect(() => {
-    load();
+    void load();
+    return () => latestLoad.current?.abort();
   }, [load]);
+
+  async function mutate(path: string, method: string, fallback: string, payload?: object) {
+    try {
+      const res = await fetch(`/api/llm-configs${path}`, {
+        method,
+        headers: payload ? { "content-type": "application/json" } : undefined,
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as ApiJson<unknown>;
+      if (res.ok && json.success) {
+        void load();
+        return true;
+      }
+      toast.error(json.error ?? fallback);
+    } catch {
+      toast.error(fallback);
+    }
+    return false;
+  }
 
   function openCreate() {
     setForm(EMPTY_FORM);
@@ -149,7 +184,9 @@ export function LLMConfigsCard() {
     let extraParams: Record<string, unknown> | undefined;
     if (form.extra_params.trim()) {
       try {
-        extraParams = JSON.parse(form.extra_params) as Record<string, unknown>;
+        const parsed = JSON.parse(form.extra_params);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return toast.error(t.llm.extraInvalid);
+        extraParams = parsed;
       } catch {
         return toast.error(t.llm.extraInvalid);
       }
@@ -167,50 +204,26 @@ export function LLMConfigsCard() {
       is_default: form.is_default,
     };
     if (form.api_key.trim()) payload.api_key = form.api_key.trim();
-    const res = form.id
-      ? await fetch(`/api/llm-configs/${form.id}`, {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload),
-        })
-      : await fetch("/api/llm-configs", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-    const json = (await res.json()) as ApiJson<unknown>;
-    setSaving(false);
-    if (!json.success) return toast.error(json.error ?? t.llm.saveFailed);
-    toast.success(form.id ? t.llm.updated : t.llm.created);
-    setDialogOpen(false);
-    load();
+    try {
+      const saved = await mutate(form.id ? `/${form.id}` : "", form.id ? "PATCH" : "POST", t.llm.saveFailed, payload);
+      if (!saved) return;
+      toast.success(form.id ? t.llm.updated : t.llm.created);
+      setDialogOpen(false);
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function remove(id: string) {
-    const res = await fetch(`/api/llm-configs/${id}`, { method: "DELETE" });
-    const json = (await res.json()) as ApiJson<unknown>;
-    if (!json.success) return toast.error(json.error ?? t.llm.deleteFailed);
-    toast.success(t.llm.deleted);
-    load();
+    if (await mutate(`/${id}`, "DELETE", t.llm.deleteFailed)) toast.success(t.llm.deleted);
   }
 
   async function setDefault(id: string) {
-    const res = await fetch(`/api/llm-configs/${id}?action=default`, { method: "POST" });
-    const json = (await res.json()) as ApiJson<unknown>;
-    if (!json.success) return toast.error(json.error ?? t.llm.setFailed);
-    toast.success(t.llm.defaultSwitched);
-    load();
+    if (await mutate(`/${id}?action=default`, "POST", t.llm.setFailed)) toast.success(t.llm.defaultSwitched);
   }
 
   async function toggleEnabled(cfg: LLMConfig) {
-    const res = await fetch(`/api/llm-configs/${cfg.id}`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ enabled: !cfg.enabled }),
-    });
-    const json = (await res.json()) as ApiJson<unknown>;
-    if (!json.success) return toast.error(json.error ?? t.llm.opFailed);
-    load();
+    await mutate(`/${cfg.id}`, "PATCH", t.llm.opFailed, { enabled: !cfg.enabled });
   }
 
   async function test(cfg: LLMConfig) {
@@ -225,6 +238,8 @@ export function LLMConfigsCard() {
       } else {
         toast.error(t.llm.testFail, { description: json.data?.error ?? json.error ?? t.llm.unknownError });
       }
+    } catch {
+      toast.error(t.llm.testFail);
     } finally {
       setTestingId(null);
     }
@@ -245,7 +260,13 @@ export function LLMConfigsCard() {
         </Button>
       </CardHeader>
       <CardContent className="space-y-2">
-        {configs === null && <p className="text-[12px] text-muted-foreground">{t.common.loading}</p>}
+        {loadFailed && (
+          <div role="alert" className="flex items-center gap-2 text-sm">
+            {t.llm.loadFailed}
+            <Button variant="outline" size="sm" onClick={load}>{t.llm.retry}</Button>
+          </div>
+        )}
+        {!loadFailed && configs === null && <p className="text-[12px] text-muted-foreground">{t.common.loading}</p>}
         {configs !== null && configs.length === 0 && (
           <p className="border border-dashed border-border px-3 py-4 text-center text-[12px] text-muted-foreground">
             {t.llm.empty}

@@ -1,7 +1,8 @@
 // AI 助手写操作确认：用户批准/拒绝后执行并继续生成总结（SSE 事件流）
 
 import { NextRequest } from "next/server";
-import { encodeEvent, getPendingConfirmation, removePendingConfirmation, resumeAfterConfirmation, type ChatEvent } from "@/lib/ai/orchestrator";
+import { chatResponse } from "@/lib/ai/chat-events";
+import { getPendingConfirmation, removePendingConfirmation, resumeAfterConfirmation } from "@/lib/ai/orchestrator";
 import { appendMessage, getSession } from "@/lib/ai/chat-store";
 import { resolveAuth } from "@/lib/auth/guard";
 
@@ -23,6 +24,9 @@ export async function POST(request: NextRequest) {
     if (!body.confirmation_id) {
       return Response.json({ success: false, error: "缺少 confirmation_id" }, { status: 400 });
     }
+    if (typeof body.approved !== "boolean") {
+      return Response.json({ success: false, error: "请明确选择批准或拒绝" }, { status: 400 });
+    }
     const pending = getPendingConfirmation(body.confirmation_id);
     if (!pending) {
       return Response.json({ success: false, error: "确认请求不存在或已过期，请重新发起操作" }, { status: 404 });
@@ -31,43 +35,20 @@ export async function POST(request: NextRequest) {
     if (pending.userId && pending.userId !== authCtx.userId) {
       return Response.json({ success: false, error: "无权确认他人发起的操作" }, { status: 403 });
     }
-    removePendingConfirmation(body.confirmation_id);
 
     // 携带 session_id 时把确认后的总结落库（该会话需仍存在）
     const sessionId = typeof body.session_id === "string" ? body.session_id : "";
-    const persist = sessionId ? ((await getSession(sessionId)) ? sessionId : "") : "";
+    if (sessionId && !(await getSession(sessionId))) {
+      return Response.json({ success: false, error: "会话不存在或已过期" }, { status: 404 });
+    }
+    // 查询会话期间可能已被另一个请求处理，消费确认项前再次核对。
+    if (getPendingConfirmation(body.confirmation_id) !== pending) {
+      return Response.json({ success: false, error: "确认请求已处理或已过期" }, { status: 409 });
+    }
+    removePendingConfirmation(body.confirmation_id);
 
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        const encoder = new TextEncoder();
-        const emit = (event: ChatEvent) => controller.enqueue(encoder.encode(encodeEvent(event)));
-        let assistantText = "";
-        try {
-          for await (const event of resumeAfterConfirmation(request, pending, body.approved === true)) {
-            if (event.type === "delta") assistantText += event.content;
-            emit(event);
-          }
-          if (persist && assistantText.trim()) {
-            await appendMessage(persist, "assistant", assistantText.trim());
-          }
-        } catch (err) {
-          emit({
-            type: "error",
-            message: err instanceof Error ? err.message : "确认处理失败",
-          });
-        } finally {
-          controller.close();
-        }
-      },
-    });
-
-    return new Response(stream, {
-      headers: {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-      },
+    return chatResponse(resumeAfterConfirmation(request, pending, body.approved === true), {
+      save: sessionId ? (text) => appendMessage(sessionId, "assistant", text) : undefined,
     });
   } catch (err) {
     return Response.json(
