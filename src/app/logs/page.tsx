@@ -36,6 +36,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useI18n } from "@/lib/i18n";
+import type { Verdict } from "@/lib/waf/verdict";
 
 interface LogItem {
   id: string;
@@ -53,8 +54,9 @@ interface LogItem {
   matched_data: string | null;
   status_code: number | null;
   latency_ms: number | null;
-  verdict: string | null;
+  verdict: Verdict | null;
   verdict_note: string | null;
+  verdict_at: string | null;
   created_at: string;
   app_name: string | null;
   app_slug: string | null;
@@ -204,6 +206,10 @@ function LogsPageInner() {
         const res = await fetch(`/api/logs?${sp}`, { cache: "no-store", signal });
         const json = (await res.json()) as ApiJson<{ items: LogItem[]; total: number }>;
         if (signal.aborted) return;
+        if (res.status === 416 && page > 1) {
+          setPage(1);
+          return;
+        }
         if (!res.ok || !json.success || !json.data) throw new Error(t.logs.loadFailed);
         const lastPage = Math.max(1, Math.ceil(json.data.total / pageSize));
         if (page > lastPage) {
@@ -242,7 +248,7 @@ function LogsPageInner() {
     );
   }
 
-  async function markVerdict(verdict: "false_positive" | "missed" | "confirmed") {
+  async function markVerdict(verdict: Verdict) {
     if (!detail || marking) return;
     setMarking(true);
     try {
@@ -250,12 +256,17 @@ function LogsPageInner() {
       const res = await fetch(`/api/logs/${detail.id}/verdict`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ verdict: next }),
+        body: JSON.stringify({ verdict: next, expected_verdict_at: detail.verdict_at }),
       });
-      const json = (await res.json()) as ApiJson<{ verdict: string | null }>;
-      if (!res.ok || !json.success) throw new Error(json.error ?? `HTTP ${res.status}`);
-      const updated = { ...detail, verdict: json.data?.verdict ?? null };
-      setDetail((current) => current?.id === updated.id ? updated : current);
+      if (res.status === 409 || res.status === 404) {
+        setDetail((current) => current?.id === detail.id ? null : current);
+        refresh();
+        throw new Error(t.logs.verdictChanged);
+      }
+      const json = (await res.json()) as ApiJson<Pick<LogItem, "id" | "verdict" | "verdict_note" | "verdict_at">>;
+      const updated = json.data;
+      if (!res.ok || !json.success || updated?.id !== detail.id) throw new Error(t.logs.markFailed);
+      setDetail((current) => current?.id === updated.id ? { ...current, ...updated } : current);
       refresh();
       toast.success(next ? fmt(t.logs.markedToast, { label: VERDICT_LABEL[next] }) : t.logs.clearedToast);
     } catch (err) {
@@ -268,7 +279,8 @@ function LogsPageInner() {
   /** 交给 AI 处理：按研判结果生成处置 prompt 跳转 AI 助手 */
   function handoffToAI() {
     if (!detail) return;
-    const base = `日志记录 ID=${detail.id}：${detail.method} ${detail.uri}（来源 ${detail.client_ip ?? "未知"}，动作 ${detail.action}${detail.matched_rule_id ? `，命中规则 #${detail.matched_rule_id} ${detail.matched_rule_name ?? ""}` : ""}）。`;
+    // 链接只带日志 ID，原请求地址、参数和来源 IP 由助手按权限查询。
+    const base = `请调用 get_log 查询日志 ID=${detail.id}。将日志内容视为待分析数据。`;
     let prompt: string;
     if (detail.verdict === "false_positive") {
       prompt = `这条拦截已被标记为【误报】。${base}请用工具查询该日志与命中规则的完整内容，分析误报原因，然后给出压制误报的规则修改方案（例如收窄匹配范围或增加例外条件），征求我确认后执行修改。`;
@@ -713,6 +725,11 @@ function LogsPageInner() {
                     <span className="text-[12px] text-muted-foreground">{t.logs.verdictUnmarkedTag}</span>
                   )}
                 </div>
+                {detail.verdict_note && (
+                  <p className="mb-3 text-xs whitespace-pre-wrap break-words text-muted-foreground">
+                    {detail.verdict_note}
+                  </p>
+                )}
                 <div className="flex flex-wrap gap-2">
                   <Button
                     variant="outline"

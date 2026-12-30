@@ -290,6 +290,11 @@ export function parseRuleText(text: string): ParseResult {
   let defaultAction: "pass" | "deny" | undefined;
 
   for (const line of lines) {
+    if (currentChain && !/^SecRule\s/i.test(line)) {
+      errors.push("链式规则缺少后续 SecRule");
+      rules.pop();
+      currentChain = null;
+    }
     // SecDefaultAction "phase:x,log,pass|deny" —— 定义 block 的继承语义
     const defaultMatch = line.match(/^SecDefaultAction\s+"((?:[^"\\]|\\.)*)"\s*$/i);
     if (defaultMatch) {
@@ -345,9 +350,17 @@ export function parseRuleText(text: string): ParseResult {
         }
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
+        if (currentChain) {
+          rules.pop();
+          currentChain = null;
+        }
       }
     }
     // SecRuleEngine / SecComponentSignature 等配置指令忽略
+  }
+  if (currentChain) {
+    errors.push("链式规则缺少后续 SecRule");
+    rules.pop();
   }
   return { rules, errors, defaultAction };
 }

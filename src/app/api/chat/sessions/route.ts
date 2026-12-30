@@ -19,8 +19,11 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = (await request.json().catch(() => ({}))) as { title?: string };
-    const session = await createSession(body.title?.trim() || "新会话");
+    const body: unknown = request.body ? await request.json().catch(() => null) : {};
+    if (!body || typeof body !== "object" || Array.isArray(body)) return fail("会话参数格式错误");
+    const title = "title" in body ? body.title : "";
+    if (typeof title !== "string") return fail("会话标题必须是字符串");
+    const session = await createSession(title.trim() || "新会话");
     return ok(session);
   } catch (err) {
     return fail(err instanceof Error ? err.message : "创建失败", 500);

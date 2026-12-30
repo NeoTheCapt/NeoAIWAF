@@ -1,5 +1,7 @@
 // SecRule 操作符与转换函数实现（ModSecurity 兼容子集）
 
+import { matchesIp } from "./ip-range";
+import { compileRulePattern } from "./regex";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -186,24 +188,35 @@ function base64Decode(value: string): string {
 }
 
 /** @pmFromFile 词表缓存（文件内容 100% 来自 OWASP CRS 官方 .data 文件） */
-const pmFileCache = new Map<string, string[]>();
+interface Phrase {
+  value: string;
+  lower: string;
+}
+const pmFileCache = new Map<string, { phrases: Phrase[]; expires: number }>();
 
-function loadPmFile(fileName: string): string[] {
-  const safe = fileName.replace(/[^a-zA-Z0-9._-]/g, "");
-  const cached = pmFileCache.get(safe);
-  if (cached) return cached;
-  let phrases: string[] = [];
+export function clearPhraseCache() {
+  pmFileCache.clear();
+}
+
+function loadPmFile(fileName: string): Phrase[] {
+  if (!/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*\.data$/.test(fileName)) return [];
+  const cached = pmFileCache.get(fileName);
+  const now = Date.now();
+  if (cached && cached.expires > now) return cached.phrases;
+  let phrases: Phrase[];
   try {
-    const filePath = path.resolve(process.cwd(), "crs-data", safe);
+    const filePath = path.resolve(process.cwd(), "crs-data", fileName);
     const raw = readFileSync(filePath, "utf8");
     phrases = raw
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith("#"));
+      .filter((l) => l && !l.startsWith("#"))
+      .map(value => ({ value, lower: value.toLowerCase() }));
   } catch {
-    phrases = [];
+    phrases = cached?.phrases ?? [];
   }
-  pmFileCache.set(safe, phrases);
+  if (!cached && pmFileCache.size >= 128) pmFileCache.clear();
+  pmFileCache.set(fileName, { phrases, expires: now + 15_000 });
   return phrases;
 }
 
@@ -234,14 +247,6 @@ export interface OperatorResult {
   matchedValue?: string;
   /** @rx 捕获组（capture 动作时写入 TX:0-9） */
   groups?: string[];
-}
-
-function compileRegex(pattern: string): RegExp | null {
-  try {
-    return new RegExp(pattern);
-  } catch {
-    return null;
-  }
 }
 
 /** libinjection 风格的 SQLi 启发式指纹 */
@@ -305,32 +310,16 @@ function parsePhrases(arg: string): string[] {
   return phrases;
 }
 
-function ipInCidr(ip: string, cidr: string): boolean {
-  const [base, bitsRaw] = cidr.split("/");
-  const bits = parseInt(bitsRaw ?? "32", 10);
-  const toInt = (v: string): number | null => {
-    const parts = v.split(".").map((p) => parseInt(p, 10));
-    if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) {
-      return null;
-    }
-    return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
-  };
-  const ipInt = toInt(ip);
-  const baseInt = toInt(base);
-  if (ipInt === null || baseInt === null) return false;
-  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
-  return (ipInt & mask) === (baseInt & mask);
-}
-
 /** 执行操作符匹配 */
 export function executeOperator(
   operator: string,
   arg: string,
-  value: string
+  value: string,
+  compiled?: RegExp,
 ): OperatorResult {
   switch (operator) {
     case "@rx": {
-      const regex = compileRegex(arg);
+      const regex = compiled ?? compileRulePattern(arg);
       if (!regex) return { matched: false };
       const m = value.match(regex);
       return m
@@ -340,8 +329,8 @@ export function executeOperator(
     case "@pmfromfile": {
       const lower = value.toLowerCase();
       for (const phrase of loadPmFile(arg)) {
-        if (phrase && lower.includes(phrase.toLowerCase())) {
-          return { matched: true, matchedValue: phrase };
+        if (lower.includes(phrase.lower)) {
+          return { matched: true, matchedValue: phrase.value };
         }
       }
       return { matched: false };
@@ -360,6 +349,8 @@ export function executeOperator(
         ? { matched: true, matchedValue: arg }
         : { matched: false };
     }
+    case "@within":
+      return arg.includes(value) ? { matched: true, matchedValue: value } : { matched: false };
     case "@beginswith": {
       return value.startsWith(arg)
         ? { matched: true, matchedValue: arg }
@@ -383,17 +374,8 @@ export function executeOperator(
         ? { matched: true, matchedValue: value.slice(0, 120) }
         : { matched: false };
     }
-    case "@ipmatch": {
-      const targets = arg.split(/[,\s]+/).filter(Boolean);
-      for (const t of targets) {
-        if (t.includes("/")) {
-          if (ipInCidr(value, t)) return { matched: true, matchedValue: value };
-        } else if (value === t) {
-          return { matched: true, matchedValue: value };
-        }
-      }
-      return { matched: false };
-    }
+    case "@ipmatch":
+      return matchesIp(arg, value) ? { matched: true, matchedValue: value } : { matched: false };
     case "@validateurlencoding": {
       const invalid = /%(?![0-9a-fA-F]{2})/.test(value);
       return invalid ? { matched: true, matchedValue: value.slice(0, 120) } : { matched: false };
@@ -452,6 +434,7 @@ export const SUPPORTED_OPERATORS = [
   "@pm",
   "@pmFromFile",
   "@contains",
+  "@within",
   "@beginsWith",
   "@endsWith",
   "@streq",
@@ -459,6 +442,8 @@ export const SUPPORTED_OPERATORS = [
   "@detectXSS",
   "@ipMatch",
   "@validateUrlEncoding",
+  "@validateByteRange",
+  "@unconditionalMatch",
   "@eq",
   "@gt",
   "@ge",
@@ -471,12 +456,17 @@ export const SUPPORTED_VARIABLES = [
   "ARGS_NAMES",
   "REQUEST_URI",
   "REQUEST_FILENAME",
+  "REQUEST_BASENAME",
+  "REQUEST_LINE",
   "REQUEST_METHOD",
   "QUERY_STRING",
   "REQUEST_BODY",
   "REQUEST_HEADERS",
   "REQUEST_HEADERS:<name>",
+  "REQUEST_HEADERS_NAMES",
   "REQUEST_COOKIES",
   "REQUEST_COOKIES:<name>",
+  "REQUEST_COOKIES_NAMES",
   "REMOTE_ADDR",
+  "TX",
 ];

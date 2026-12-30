@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
+import { AsyncCache } from "@/lib/async-cache";
 import { fail } from "@/lib/api";
 
 export interface AuthContext {
@@ -9,49 +10,41 @@ export interface AuthContext {
   role: "admin" | "analyst";
 }
 
-interface CachedAuth {
-  ctx: AuthContext;
-  expireAt: number;
+// 并发请求共用校验，缓存仅保留成功的身份，限制长期运行时的占用。
+const authCache = new AsyncCache<AuthContext | undefined>(5_000, 512);
+
+export async function getVerifiedUser(token: string) {
+  const { data, error } = await getSupabaseClient(token).auth.getUser();
+  if (error) {
+    if (error.status === 400 || error.status === 401 || error.status === 403) return null;
+    throw new Error("身份验证服务暂时不可用");
+  }
+  return data.user;
 }
 
-// token → 身份 内存缓存（15s），避免每个 API 请求都打两次 Supabase
-const authCache = new Map<string, CachedAuth>();
-const AUTH_CACHE_TTL_MS = 5_000;
-
-/** 从 x-session 头解析登录身份；未登录/被禁用返回 null */
-export async function resolveAuth(request: NextRequest): Promise<AuthContext | null> {
+/** 无会话或账号已禁用返回 null。服务异常交给 requireAuth 返回 503。 */
+async function resolveAuth(request: NextRequest): Promise<AuthContext | null> {
   const token = request.headers.get("x-session");
   if (!token) return null;
 
-  const cached = authCache.get(token);
-  if (cached && cached.expireAt > Date.now()) return cached.ctx;
-
-  try {
-    const userClient = getSupabaseClient(token);
-    const { data, error } = await userClient.auth.getUser();
-    if (error || !data.user) return null;
-
-    const svc = getSupabaseClient();
-    const { data: profile } = await svc
+  const context = await authCache.get(token, async () => {
+    const user = await getVerifiedUser(token);
+    if (!user) return undefined;
+    const { data: profile, error } = await getSupabaseClient()
       .from("user_profiles")
       .select("email,full_name,role,status")
-      .eq("user_id", data.user.id)
+      .eq("user_id", user.id)
       .maybeSingle();
-
-    // 无档案（未经过 /api/auth/session 同步）或被禁用 → 视为未登录
-    if (!profile || profile.status !== "active") return null;
-
-    const ctx: AuthContext = {
-      userId: data.user.id,
-      email: profile.email as string,
-      fullName: (profile.full_name as string | null) ?? null,
+    if (error) throw new Error("用户档案查询失败");
+    if (profile?.status !== "active") return undefined;
+    return {
+      userId: user.id,
+      email: profile.email,
+      fullName: profile.full_name,
       role: profile.role === "admin" ? "admin" : "analyst",
     };
-    authCache.set(token, { ctx, expireAt: Date.now() + AUTH_CACHE_TTL_MS });
-    return ctx;
-  } catch {
-    return null;
-  }
+  });
+  return context ?? null;
 }
 
 /** 使指定 token 的缓存失效（改角色/禁用用户后调用） */
@@ -72,9 +65,13 @@ export interface GuardFail {
 
 /** 要求登录：失败返回 401 */
 export async function requireAuth(request: NextRequest): Promise<GuardOk | GuardFail> {
-  const ctx = await resolveAuth(request);
-  if (!ctx) return { response: fail("未登录或登录已过期，请重新登录", 401) };
-  return { ctx };
+  try {
+    const ctx = await resolveAuth(request);
+    if (!ctx) return { response: fail("未登录或登录已过期，请重新登录", 401) };
+    return { ctx };
+  } catch {
+    return { response: fail("身份验证服务暂时不可用，请稍后重试", 503) };
+  }
 }
 
 /** 要求管理员：未登录 401，非管理员 403 */

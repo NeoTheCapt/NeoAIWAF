@@ -1,10 +1,16 @@
 // AI 审计：分析安全事件，流式生成审计报告并入库
-// 走 provider 层多模型调用：模型配置 temperature/max_tokens 优先，此处 0.3 低温仅作任务级兜底
+// 模型配置优先，未配置时沿用平台生成参数。
 
+import { maskMatchedData } from "@/lib/waf/log-privacy";
 import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
+import { auditCounts, auditWindow } from "@/lib/ai/audit-counts";
+import { fail } from "@/lib/api";
 import { sseResponse } from "@/lib/llm";
 import { chatStream } from "@/lib/llm/provider";
+import { loadWafSettings } from "@/lib/waf/store";
+import { generationDisabled } from "@/lib/ai/features";
+import { isGuardFail, requireAdmin } from "@/lib/auth/guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,34 +25,43 @@ const RANGE_MS: Record<RangeKey, number> = {
 };
 
 export async function POST(request: NextRequest) {
+  // 旧接口会直接归档报告，与助手的归档写操作保持相同权限。
+  const auth = await requireAdmin(request);
+  if (isGuardFail(auth)) return auth.response;
+  let settings: Awaited<ReturnType<typeof loadWafSettings>>;
+  try {
+    settings = await loadWafSettings();
+    if (!settings.aiAuditEnabled) return fail(generationDisabled, 403);
+  } catch {
+    return fail("无法读取 AI 功能配置，请稍后重试", 503);
+  }
   let body: { range?: RangeKey };
   try {
     body = (await request.json()) as { range?: RangeKey };
   } catch {
     body = {};
   }
-  const range: RangeKey = body.range && RANGE_MS[body.range] ? body.range : "7d";
-  const since = new Date(Date.now() - RANGE_MS[range]).toISOString();
+  const range = body?.range && Object.hasOwn(RANGE_MS, body.range) ? body.range : "7d";
+  const rangeHours = RANGE_MS[range] / 3_600_000;
+  const window = auditWindow(rangeHours);
 
   const client = getSupabaseClient();
   const { data: events, error } = await client
     .from("waf_logs")
     .select("client_ip, method, uri, action, matched_rule_name, category, severity, matched_data, created_at")
     .in("action", ["blocked", "detected"])
-    .gte("created_at", since)
+    .gte("created_at", window.since)
+    .lt("created_at", window.until)
     .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
     .limit(200);
-  if (error) {
-    return new Response(JSON.stringify({ success: false, error: `读取安全事件失败: ${error.message}` }), {
-      status: 500,
-      headers: { "content-type": "application/json" },
-    });
-  }
-  if (!events || events.length === 0) {
-    return new Response(
-      JSON.stringify({ success: false, error: "所选时间范围内没有安全事件，无法生成审计报告" }),
-      { status: 400, headers: { "content-type": "application/json" } }
-    );
+  if (error) return fail(`读取安全事件失败: ${error.message}`, 500);
+  if (!events?.length) return fail("所选时间范围内没有安全事件，无法生成审计报告");
+  let totals;
+  try {
+    totals = await auditCounts(client, window);
+  } catch (err) {
+    return fail(err instanceof Error ? err.message : "审计统计失败", 500);
   }
 
   // 聚合统计供 AI 分析
@@ -63,9 +78,9 @@ export async function POST(request: NextRequest) {
 
   const summary = {
     range,
-    total_events: events.length,
-    blocked: events.filter((e) => e.action === "blocked").length,
-    detected: events.filter((e) => e.action === "detected").length,
+    ...totals,
+    total_events: totals.event_count,
+    sample_size: events.length,
     top_categories: sortTop(catMap, 10).map(([k, v]) => ({ category: k, count: v })),
     top_ips: sortTop(ipMap, 10).map(([k, v]) => ({ ip: k, count: v })),
     top_uris: sortTop(uriMap, 10).map(([k, v]) => ({ uri: k, count: v })),
@@ -78,7 +93,7 @@ export async function POST(request: NextRequest) {
     rule: e.matched_rule_name,
     category: e.category,
     severity: e.severity,
-    data: e.matched_data,
+    data: maskMatchedData(e.matched_data),
   }));
 
   const systemPrompt = [
@@ -90,7 +105,7 @@ export async function POST(request: NextRequest) {
     "4. 重点事件复盘（挑选 3-5 个有代表性事件分析攻击意图）",
     "5. 风险评估（总体风险等级与依据）",
     "6. 防护建议（规则调优、策略加固的具体可执行建议，可给出 SecRule 示例）",
-    "分析必须基于给定数据，不要编造不存在的事件。",
+    "分析必须基于给定数据。总量使用全量计数，分类、IP、URI 排名仅来自最近 sample_size 条事件，必须注明抽样范围。",
   ].join("\n");
   const userPrompt = [
     `时间范围: ${range}`,
@@ -106,7 +121,7 @@ export async function POST(request: NextRequest) {
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
-      { temperature: 0.3 }
+      { temperature: settings.aiTemperature ?? 0.3, maxTokens: settings.aiMaxTokens }
     );
     let report = "";
     for await (const text of stream) {
@@ -115,7 +130,6 @@ export async function POST(request: NextRequest) {
     }
 
     // 报告入库
-    const rangeHours = range === "24h" ? 24 : range === "7d" ? 168 : 720;
     const title = `${rangeHours === 24 ? "24 小时" : rangeHours === 168 ? "7 天" : "30 天"}安全审计报告`;
     // 从报告正文提取首个非标题段落作为摘要
     const excerpt =
@@ -130,7 +144,7 @@ export async function POST(request: NextRequest) {
         title: `${title} · ${new Date().toLocaleString("zh-CN", { hour12: false })}`,
         range_hours: rangeHours,
         summary: excerpt,
-        stats: { ...summary, event_count: events.length } as never,
+        stats: summary,
         report,
       })
       .select("id")

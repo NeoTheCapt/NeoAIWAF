@@ -24,11 +24,11 @@ export async function writeSecurityLog(entry: SecurityLogEntry): Promise<void> {
     const client = getSupabaseClient();
     await client.from("security_logs").insert({
       user_id: entry.userId ?? null,
-      email: entry.email ?? null,
+      email: entry.email?.slice(0, 255) ?? null,
       event: entry.event,
       detail: entry.detail ?? null,
-      ip: entry.ip ?? null,
-      user_agent: entry.userAgent ?? null,
+      ip: entry.ip?.slice(0, 64) ?? null,
+      user_agent: entry.userAgent?.slice(0, 512) ?? null,
     });
   } catch {
     // 安全日志写入失败不影响业务

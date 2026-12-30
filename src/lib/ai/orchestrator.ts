@@ -1,8 +1,10 @@
 // AI 助手编排器：tool_call 协议解析、读工具自动执行、写操作确认挂起、结果回注
 
-import { randomUUID } from "node:crypto";
+import { queueConfirmation, type PendingConfirmation } from "./confirmations";
+import type { AuthContext } from "@/lib/auth/guard";
 import type { NextRequest } from "next/server";
-import { chatInvoke, type ChatMessage, type ChatParams } from "@/lib/llm/provider";
+import { streamReply, type ToolCall } from "./model-reply";
+import { chatStream, type ChatMessage, type ChatParams } from "@/lib/llm/provider";
 import { loadWafSettings } from "@/lib/waf/store";
 import {
   TOOL_DEFINITIONS,
@@ -10,21 +12,21 @@ import {
   executeReadTool,
   getToolDefinition,
   prepareWriteTool,
-  type PreparedWrite,
 } from "@/lib/ai/tools";
 import { sysLog } from "@/lib/system-log";
 import type { ChatEvent } from "./chat-events";
+import { generationDisabled, requiresAiGeneration } from "./features";
 
 // ---------------- 提示词 ----------------
 
 const SECURITY_CONTEXT = `你是 NeoAIWAF 平台的 AI 安全运营助手。NeoAIWAF 是基于 ModSecurity 规则引擎理念的 Web 应用防火墙：
 - 三服务拓扑：管理后台(5000) / WAF 网关(5100，业务流量入口) / 演示下游(5200)
-- 规则为 ModSecurity SecRule 语法，已内置 OWASP CRS 4.28 官方原版规则集（异常评分模型：命中计分，阈值 5 分触发 949 拦截）
-- 应用模式：protection=拦截，detection=仅记录；引擎总开关 engine_mode=on/detection/off
+- 规则为 ModSecurity SecRule 语法，已内置 OWASP CRS 4.28 官方原版规则集（异常评分模型：命中计分，达到配置阈值时由 949 判定，默认阈值 5 分）
+- engine_mode=on 时按应用模式执行，protection 可拦截，detection 只告警。全局 detection 对所有应用只告警，off 跳过规则检测。维护和访问控制仍然生效。
 - 日志 action：blocked 已拦截 / detected 检测放行 / passed 放行；研判 verdict：false_positive 误报 / confirmed 确认攻击 / missed 漏报`;
 
-function buildSystemPrompt(): string {
-  const toolDocs = TOOL_DEFINITIONS.map(
+function buildSystemPrompt(canWrite: boolean, generation: boolean): string {
+  const toolDocs = TOOL_DEFINITIONS.filter(t => (canWrite || t.kind === "read") && (generation || !requiresAiGeneration(t.name))).map(
     (t) => `- ${t.name}（${t.kind === "read" ? "读" : "写，需用户确认"}）：${t.description}\n  参数：${t.params}`
   ).join("\n");
 
@@ -51,91 +53,13 @@ ${toolDocs}
 - 回答用中文，数据用 markdown 表格或列表组织，规则文本用代码块`;
 }
 
-// ---------------- tool_call 解析 ----------------
-
-interface ToolCall {
-  tool: string;
-  args: Record<string, unknown>;
-}
-
-function parseToolCall(text: string): ToolCall | null {
-  const m = /```tool_call\s*([\s\S]*?)```/.exec(text);
-  if (!m) return null;
-  try {
-    const parsed = JSON.parse(m[1]) as { tool?: unknown; args?: unknown };
-    if (typeof parsed.tool !== "string" || !parsed.tool) return null;
-    return {
-      tool: parsed.tool,
-      args: (parsed.args && typeof parsed.args === "object" ? parsed.args : {}) as Record<string, unknown>,
-    };
-  } catch {
-    return null;
-  }
-}
-
-// ---------------- 待确认写操作（内存挂起，10 分钟 TTL） ----------------
-
-export interface PendingConfirmation {
-  id: string;
-  userId: string;
-  prepared: PreparedWrite;
-  messages: ChatMessage[];
-  expiresAt: number;
-}
-
-const pendingConfirmations = new Map<string, PendingConfirmation>();
-
-// 定期清理过期确认项（每 5 分钟）
-const GC_INTERVAL = 5 * 60_000;
-let gcTimer: ReturnType<typeof setInterval> | null = null;
-
-function ensureGcTimer(): void {
-  if (gcTimer) return;
-  gcTimer = setInterval(() => {
-    gcPending();
-    if (pendingConfirmations.size === 0 && gcTimer) {
-      clearInterval(gcTimer);
-      gcTimer = null;
-    }
-  }, GC_INTERVAL);
-  // 不阻止进程退出
-  if (gcTimer && typeof gcTimer === "object" && "unref" in gcTimer) {
-    gcTimer.unref();
-  }
-}
-
-function gcPending(): void {
-  const now = Date.now();
-  for (const [k, v] of pendingConfirmations) {
-    if (v.expiresAt < now) pendingConfirmations.delete(k);
-  }
-}
-
-export function getPendingConfirmation(id: string): PendingConfirmation | null {
-  gcPending();
-  return pendingConfirmations.get(id) ?? null;
-}
-
-export function removePendingConfirmation(id: string): void {
-  pendingConfirmations.delete(id);
-}
-
 // ---------------- 编排主流程 ----------------
 
 const TOOL_RESULT_LIMIT = 6000;
 
 function truncateResult(data: unknown): string {
-  const text = JSON.stringify(data, null, 1);
+  const text = JSON.stringify(data, null, 1) ?? "null";
   return text.length > TOOL_RESULT_LIMIT ? `${text.slice(0, TOOL_RESULT_LIMIT)}\n…（结果已截断）` : text;
-}
-
-/** 全文切片回放（工具探测采用非流式调用后，保持打字机体验） */
-async function* replayText(text: string): AsyncGenerator<string> {
-  const step = 24;
-  for (let i = 0; i < text.length; i += step) {
-    yield text.slice(i, i + step);
-    await new Promise((r) => setTimeout(r, 12));
-  }
 }
 
 /**
@@ -145,7 +69,8 @@ async function* replayText(text: string): AsyncGenerator<string> {
 export async function* runOrchestration(
   request: NextRequest,
   history: ChatMessage[],
-  userId?: string,
+  actor: Pick<AuthContext, "userId" | "role">,
+  sessionId?: string,
 ): AsyncGenerator<ChatEvent> {
   // 从平台设置读取 AI 编排参数
   const aiSettings = await loadWafSettings();
@@ -154,28 +79,31 @@ export async function* runOrchestration(
     maxTokens: aiSettings.aiMaxTokens,
     temperature: aiSettings.aiTemperature,
   };
-  const systemPrompt = aiSettings.aiSystemPrompt || buildSystemPrompt();
+  const canWrite = actor.role === "admin";
+  const systemPrompt = [
+    aiSettings.aiSystemPrompt || buildSystemPrompt(canWrite, aiSettings.aiAuditEnabled),
+    canWrite ? "" : "当前用户是分析师，仅可使用读工具。请提供分析或修改建议，不能执行、确认、归档或回滚变更。",
+    aiSettings.aiAuditEnabled ? "" : "平台已关闭 AI 审计与规则生成。不要生成审计报告、编写规则或修改规则原文。",
+  ].filter(Boolean).join("\n");
   const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }, ...history];
 
-  for (let round = 0; round < maxRounds; round++) {
-    let assistantText: string;
+  // 上限只约束工具调用次数。最后一次工具返回后仍要允许模型输出总结。
+  for (let round = 0; round <= maxRounds; round++) {
+    let call: ToolCall | null;
     try {
-      assistantText = await chatInvoke(request, messages, chatParams);
+      const { stream } = await chatStream(request, messages, chatParams);
+      call = yield* streamReply(stream);
     } catch (err) {
       yield { type: "error", message: `模型调用失败：${err instanceof Error ? err.message : "未知错误"}` };
       return;
     }
-
-    const call = parseToolCall(assistantText);
     if (!call) {
-      // 纯文本最终回答
-      for await (const piece of replayText(assistantText)) {
-        yield { type: "delta", content: piece };
-      }
       yield { type: "done" };
       return;
     }
-
+    if (request.signal.aborted) return;
+    if (round === maxRounds) break;
+    const assistantText = call.text;
     const def = getToolDefinition(call.tool);
     if (!def) {
       messages.push({ role: "assistant", content: assistantText });
@@ -198,22 +126,29 @@ export async function* runOrchestration(
       continue;
     }
 
+    if (!canWrite) {
+      yield { type: "delta", content: "当前账号仅能使用查询工具。请联系管理员确认并执行变更。" };
+      yield { type: "done" };
+      return;
+    }
+    if (!aiSettings.aiAuditEnabled && requiresAiGeneration(call.tool, call.args)) {
+      yield { type: "error", message: generationDisabled };
+      return;
+    }
+
     // 写工具：prepare + 挂起确认
     try {
       const prepared = await prepareWriteTool(call.tool, call.args);
-      const confirmationId = randomUUID();
-      const pending: PendingConfirmation = {
-        id: confirmationId,
-        userId: userId ?? "",
+      if (request.signal.aborted) return;
+      const pending = queueConfirmation({
+        userId: actor.userId,
+        sessionId,
         prepared,
         messages: [...messages, { role: "assistant", content: assistantText }],
-        expiresAt: Date.now() + 10 * 60_000,
-      };
-      pendingConfirmations.set(confirmationId, pending);
-      ensureGcTimer();
+      });
       yield {
         type: "confirmation_required",
-        confirmation_id: confirmationId,
+        confirmation_id: pending.id,
         tool: call.tool,
         summary: prepared.summary,
         args: call.args,
@@ -235,6 +170,21 @@ export async function* runOrchestration(
   yield { type: "error", message: "工具调用轮次过多，已中止。请缩小问题范围后重试。" };
 }
 
+/** 总结回合只输出文字，不能触发新的工具调用。 */
+async function* summarize(request: NextRequest, messages: ChatMessage[]): AsyncGenerator<ChatEvent> {
+  try {
+    const settings = await loadWafSettings();
+    const { stream } = await chatStream(request, messages, {
+      temperature: settings.aiTemperature, maxTokens: settings.aiMaxTokens,
+    });
+    const call = yield* streamReply(stream);
+    if (call) throw new Error("模型返回了额外的工具调用，已忽略");
+    yield { type: "done" };
+  } catch (err) {
+    yield { type: "error", message: `模型总结失败：${err instanceof Error ? err.message : "未知错误"}` };
+  }
+}
+
 /**
  * 确认/拒绝写操作后的续跑：执行 → 结果回注 → 继续编排生成总结。
  */
@@ -247,10 +197,7 @@ export async function* resumeAfterConfirmation(
 
   if (!approved) {
     messages.push({ role: "user", content: `用户拒绝了写操作「${pending.prepared.summary}」，请不要执行，向用户简要确认已取消。` });
-    const aiSettings = await loadWafSettings();
-    const text = await chatInvoke(request, messages, { temperature: aiSettings.aiTemperature, maxTokens: aiSettings.aiMaxTokens });
-    for await (const piece of replayText(text)) yield { type: "delta", content: piece };
-    yield { type: "done" };
+    yield* summarize(request, messages);
     return;
   }
 
@@ -264,23 +211,16 @@ export async function* resumeAfterConfirmation(
     return;
   }
   yield { type: "tool", name: pending.prepared.tool, status: "done" };
-  yield { type: "change_applied", change_id: applyResult.changeId, summary: pending.prepared.summary };
+  const canRollback = pending.prepared.tool !== "rollback_change";
+  yield { type: "change_applied", change_id: applyResult.changeId, summary: pending.prepared.summary, can_rollback: canRollback };
   void sysLog.info("ai", `AI 写工具 ${pending.prepared.tool} 已执行（变更 ${applyResult.changeId}）`, {
     tool: pending.prepared.tool, changeId: applyResult.changeId, userId: pending.userId,
   });
 
   messages.push({
     role: "user",
-    content: `用户已批准，写操作 ${pending.prepared.tool} 执行成功（变更编号 ${applyResult.changeId}，可回滚）：\n${truncateResult(applyResult.result.data)}\n请向用户总结本次变更内容及影响。`,
+    content: `用户已批准，写操作 ${pending.prepared.tool} 执行成功（变更编号 ${applyResult.changeId}${canRollback ? "，可回滚" : "，回滚记录不可再次回滚"}）：\n${truncateResult(applyResult.result.data)}\n请向用户总结本次变更内容及影响。`,
   });
 
-  try {
-    const aiSettings = await loadWafSettings();
-    const text = await chatInvoke(request, messages, { temperature: aiSettings.aiTemperature, maxTokens: aiSettings.aiMaxTokens });
-    for await (const piece of replayText(text)) yield { type: "delta", content: piece };
-  } catch (err) {
-    yield { type: "error", message: `模型总结失败：${err instanceof Error ? err.message : "未知错误"}` };
-    return;
-  }
-  yield { type: "done" };
+  yield* summarize(request, messages);
 }

@@ -11,29 +11,30 @@
 ### 防护引擎（ModSecurity 兼容）
 
 - **SecRule 兼容引擎**：支持 TX 变量、`%{tx.xxx}` 宏展开、`setvar`（set/inc/dec、`&TX` 计数）、`capture` 捕获组、SecAction / SecDefaultAction / SecMarker、`skipAfter` 锚点跳转、规则链（chain）
-- **CRS 协同检测异常评分模型**：901 初始化阈值/分值 → 9xx 攻击规则按 Paranoia Level 记分 → 949 汇总 `blocking_inbound_anomaly_score` 超阈值阻断
-- **OWASP CRS 4.28.0 官方原版规则**：收录 320/351 条（91%）+ 25 个 `.data` 文件（`@pmFromFile`），零改写入库为默认规则集
+- **CRS 异常评分**按平台设置的 Paranoia Level 计算入站分数。901 初始化评分，9xx 规则累加分数，949 在总分达到或超过阈值时判定拦截。默认等级为 1，阈值为 5。
+- **OWASP CRS 4.28.0** 内置 320 条规则和 21 个 `.data` 词表。同步时保留平台的默认动作和已有规则的启用状态。引擎支持随附规则使用的部分 PCRE 语法。
 - 支持操作符 `@rx @pm @pmFromFile @contains @streq @beginsWith @endsWith @within @gt @ge @lt @eq @detectSQLi @detectXSS @ipMatch @validateByteRange` 及 20 种 `t:` 转换函数
 
 ### 接入与拓扑
 
 - **三服务拓扑**（同一进程）：管理后台 `5000` / WAF 网关 `5100`（检测 + 反代一体化）/ 演示下游 `5200`
 - 两级路由：`Host` 头命中应用域名（生产语义，CNAME 接入）→ 首段路径 slug（预览语义）
-- 防护模式 `protection`（命中即拦）/ 检测模式 `detection`（仅记录），引擎总开关支持全局旁路
+- 全局 `on` 按应用模式处理。应用设为 `protection` 时执行规则拦截，设为 `detection` 时仅记录告警。全局 `detection` 对所有应用仅记录规则告警，`off` 跳过规则检测。维护模式、IP 访问控制和 Basic Auth 始终生效。
+- WebSocket 需按应用开启。升级握手经过访问控制和规则检查，升级后的消息帧不做 HTTP 规则检测。
+- Node 网关原样转发二进制和分块上传。超过应用检测上限时，跳过请求体内容检查，仍检查其他请求字段。OpenResty 最多向检测服务提交 1 MiB 请求体，超过 100 个请求头时返回 431。
 - 配置热生效：管理端变更后经 `POST /__waf/reload` 即时失效网关缓存（15s TTL 兜底）
 
 ### AI 安全助手
 
-- **工具化读写**（21 个工具）：11 个读工具（日志/统计/应用/规则/规则集/设置/LLM 配置/变更）+ 10 个写工具（规则与应用增删改、设置修改、日志研判、报告归档、变更回滚）
-- **写操作确认**：所有写操作挂起为确认卡片，人工批准后执行；执行前后快照落 `change_logs`
-- **一键回滚**：任意写操作按快照反向恢复，全程审计留痕
-- **日志研判闭环**：日志中心标记误报/漏报 → 一键移交 AI → AI 压制误报或补漏报覆盖
-- **审计并入助手**：安全审计报告作为内置 prompt 模板，由助手调用日志/统计工具生成并归档
-- 流式输出（SSE）：打字机渲染 + 工具调用过程可视化
+- 分析师和管理员均可使用 10 个查询工具。管理员另有 10 个写工具，涵盖应用、规则、配置、研判、报告归档和变更回滚。
+- 正文通过 SSE 增量显示。只有整条回复符合工具协议时才处理调用。写操作需由发起管理员在原会话内确认，每项只执行一次。确认项在进程内保留 10 分钟，重启后失效，多实例部署应保持会话亲和。
+- 管理员可按 `change_logs` 快照回滚。目标已变更时需复核，回滚记录自身不能再次回滚。旧快照无法恢复未记录的应用路径路由。
+- 日志中心支持标记误报和漏报，并按日志 ID 移交 AI。研判信息被其他人修改后，页面会刷新并提示复核。
+- 关闭 `ai_audit_enabled` 会关闭审计和规则生成入口、对应模板、AI 写入规则原文及报告归档，普通对话和查询仍可用。报告归档和删除需要管理员权限。
 
 ### LLM 自定义配置
 
-- 多 provider：内置默认 / OpenAI 兼容 / Anthropic，支持 base_url、API Key（脱敏存储展示）、model、temperature、max_tokens、top_p、扩展 JSON 参数
+- 支持内置模型、OpenAI 兼容接口和 Anthropic。API 响应隐藏密钥。模型配置优先于全局生成参数，OpenAI 兼容接口按模型选择 `max_tokens` 或 `max_completion_tokens`。
 - 多配置管理、默认切换、启用开关、连接测试
 
 ### 应用级访问控制
@@ -43,12 +44,13 @@
 - **Basic Auth**：bcrypt 哈希存储，支持多账号
 - **路径路由**：最长前缀段边界匹配 + `rewrite_prefix` 路径重写，按优先级分发到不同上游
 - **Header 改写**：请求/响应头 set/remove，高危 header 黑名单防护
-- **日志记录配置**：headers 记录模式（all/none/list）、敏感头遮罩、请求体截断记录
+- **日志记录**支持全部、指定或不记录请求头。认证、Cookie、会话等敏感头始终遮罩，可额外指定要遮罩的请求头。请求体按需记录并截断，开启前请评估业务数据敏感性。
 
 ### GeoIP 地理位置
 
 - 集成 MaxMind GeoLite2 City 数据库，日志自动解析客户端 IP 地理位置
-- 支持手动上传 `.mmdb` 文件或使用 License Key 自动下载更新
+- 管理员可上传不超过 100 MiB 的 City `.mmdb` 文件，或使用 MaxMind 账户 ID 和许可证密钥下载。可在运行时注入 `MAXMIND_ACCOUNT_ID` 与 `MAXMIND_LICENSE_KEY`，详见 [MaxMind 数据库更新说明](https://dev.maxmind.com/geoip/updating-databases/)。
+- 默认写入 `data/geoip/GeoLite2-City.mmdb`。Compose 使用 `neoaiwaf-geoip` 卷。单容器可挂载 `/app/data/geoip`。使用 `WAF_GEOIP_DB_PATH` 自定义路径时，请保证父目录可写。验证失败会保留原库。
 - 日志中心可配置 GeoIP 列显示
 
 ### 界面与体验
@@ -151,6 +153,18 @@ docker build -t neoaiwaf .
 docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env neoaiwaf
 ```
 
+### 更新与回归
+
+升级前可先在预发布环境使用全局 `detection` 核对命中日志。正则兼容性和异常评分修复可能改变原有规则的命中结果。若旧版本同步后缺少编号 `900001` 的默认动作，请使用管理员账号强制重新同步相应的官方规则集，再核对分数和动作。
+
+应用及路由恢复涉及多次数据库写入。如果进程在回滚期间退出，请检查 `rolling_back` 记录、应用启用状态和关联路由，确认实际写入结果后再继续操作。
+
+### 控制台图片入口
+
+控制台已停用 Next.js 服务端图片优化，远程图片允许列表为空。更新时请重新构建镜像并替换所有控制台实例，包括通过应用 slug 挂载的实例。网关配置热更新不会更新 Next.js 构建产物。
+
+部署后，分别检查控制台直连路径 `/_next/image` 和实际挂载路径（如 `/console/_next/image`）。匿名请求应返回 401，已登录请求进入 Next.js 后应返回 404。登录页和 `/_next/static/` 下的静态资源仍应正常加载。不要在共享网关上统一封禁其他业务应用的同名路径。
+
 ---
 
 ## 目录结构
@@ -170,7 +184,7 @@ docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env neoaiwaf
 │   │   ├── i18n/                  # 多语言（zh-CN/en-US 语言包 + Provider）
 │   │   └── demo-shop/             # 演示业务站点
 │   └── storage/database/shared/   # Drizzle schema（改动后 coze-coding-ai db upgrade）
-├── crs-data/                      # CRS 4.28.0 原版资源：crs-rules.json + 25 个 .data
+├── crs-data/                      # CRS 4.28.0 原版资源：crs-rules.json + 21 个 .data
 ├── scripts/import-crs.mjs         # CRS tarball → crs-data 收录工具（可重跑）
 ├── docker/gateway/                # OpenResty 接入层（Dockerfile/nginx.conf/Lua）
 ├── AGENTS.md                      # 工程规范（架构/陷阱/验证清单）

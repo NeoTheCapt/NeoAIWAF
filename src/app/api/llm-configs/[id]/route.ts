@@ -16,7 +16,8 @@ export async function PATCH(request: NextRequest, context: Ctx) {
   const guard = await requireAdmin(request);
   if (isGuardFail(guard)) return guard.response;
   const { id } = await context.params;
-  const body = (await request.json()) as Record<string, unknown>;
+  const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return fail("模型配置格式错误");
   const invalid = validateModelOptions(body);
   if (invalid) return fail(invalid);
   const patch: Record<string, unknown> = {};
@@ -34,12 +35,13 @@ export async function PATCH(request: NextRequest, context: Ctx) {
   }
   if ("extra_params" in body) patch.extra_params = body.extra_params;
   if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
-  patch.updated_at = new Date().toISOString();
-
-  const client = getSupabaseClient();
   if (typeof body.is_default === "boolean") patch.is_default = body.is_default;
-  const { data, error } = await client.from("llm_configs").update(patch).eq("id", id).select().single();
-  if (error) return fail(error.message, 500);
+  if (!Object.keys(patch).length) return fail("没有可更新的模型字段");
+  patch.updated_at = new Date().toISOString();
+  const client = getSupabaseClient();
+  const { data, error } = await client.from("llm_configs").update(patch).eq("id", id).select().maybeSingle();
+  if (error) return fail("更新模型配置失败", 500);
+  if (!data) return fail("配置不存在", 404);
   return finishConfigSave(client, data, patch.is_default === true);
 }
 
@@ -48,8 +50,9 @@ export async function DELETE(request: NextRequest, context: Ctx) {
   if (isGuardFail(guard)) return guard.response;
   const { id } = await context.params;
   const client = getSupabaseClient();
-  const { error } = await client.from("llm_configs").delete().eq("id", id);
-  if (error) return fail(error.message, 500);
+  const { data, error } = await client.from("llm_configs").delete().eq("id", id).select("id").maybeSingle();
+  if (error) return fail("删除模型配置失败", 500);
+  if (!data) return fail("配置不存在", 404);
   invalidateLLMConfigCache();
   return ok({ id });
 }
@@ -68,14 +71,16 @@ export async function POST(request: NextRequest, context: Ctx) {
       .update({ is_default: true, enabled: true, updated_at: new Date().toISOString() })
       .eq("id", id)
       .select()
-      .single();
-    if (error) return fail(error.message, 500);
+      .maybeSingle();
+    if (error) return fail("切换默认模型失败", 500);
+    if (!data) return fail("配置不存在", 404);
     return finishConfigSave(client, data, true);
   }
 
   if (action === "test") {
-    const { data, error } = await client.from("llm_configs").select("*").eq("id", id).single();
-    if (error || !data) return fail("配置不存在", 404);
+    const { data, error } = await client.from("llm_configs").select("*").eq("id", id).maybeSingle();
+    if (error) return fail("读取模型配置失败", 500);
+    if (!data) return fail("配置不存在", 404);
     const result = await testConnection(data as LLMConfigRow);
     return ok(result);
   }

@@ -2,7 +2,7 @@
 
 > An AI-powered Web Application Firewall platform — built on a ModSecurity-compatible engine (CRS anomaly-scoring model) with official OWASP CRS 4.28.0 rules, onboarded as a reverse proxy, and operated through an AI security assistant for rule operations, log triage and audit reporting.
 
-中文 | [English](README.en.md)
+[中文](README.md) | English
 
 ---
 
@@ -11,29 +11,30 @@
 ### Detection Engine (ModSecurity-Compatible)
 
 - **SecRule-compatible engine**: TX variables, `%{tx.xxx}` macro expansion, `setvar` (set/inc/dec, `&TX` counting), `capture` groups, SecAction / SecDefaultAction / SecMarker, `skipAfter` anchors, chained rules
-- **CRS collaborative detection (anomaly scoring)**: 901 initializes thresholds/scores → 9xx attack rules score per Paranoia Level → 949 aggregates `blocking_inbound_anomaly_score` and denies past threshold
-- **Official OWASP CRS 4.28.0 rules**: 320/351 rules imported verbatim (91%) + 25 `.data` files (`@pmFromFile`), shipped as the default rule set
+- **CRS anomaly scoring** uses the configured Paranoia Level. The 901 rules initialize scoring, the 9xx rules add points, and the 949 rules flag requests at or above the inbound threshold. Defaults are level 1 and 5 points.
+- **OWASP CRS 4.28.0** includes 320 rules and 21 `.data` word lists. Sync preserves the platform default action and each existing rule's enabled state. The engine supports a subset of the PCRE syntax used by the bundled rules.
 - Operators: `@rx @pm @pmFromFile @contains @streq @beginsWith @endsWith @within @gt @ge @lt @eq @detectSQLi @detectXSS @ipMatch @validateByteRange`, plus 20 `t:` transformations
 
 ### Onboarding & Topology
 
 - **Three-service topology** (single process): admin console `5000` / WAF gateway `5100` (inspection + reverse proxy) / demo upstream `5200`
 - Two-level routing: `Host` header → app domain (production, CNAME to gateway); first path segment → slug (preview)
-- Modes: `protection` (block on hit) / `detection` (log only); a global engine switch can bypass inspection
+- Global `on` respects the application mode. Applications in `protection` enforce rule decisions and those in `detection` log alerts only. Global `detection` makes all rules alert-only across applications. Global `off` skips rule evaluation. Maintenance mode, IP access control and Basic Auth remain active in every mode.
+- Enable WebSockets per application. The gateway applies access controls and rules during the handshake. Subsequent frames are outside HTTP inspection.
+- The Node gateway forwards binary and chunked uploads intact. It skips body inspection above the application limit and continues checking other request fields. OpenResty submits at most 1 MiB of body data and returns 431 for requests with more than 100 headers.
 - Hot reload: admin changes invalidate gateway caches via `POST /__waf/reload` (15s TTL as fallback)
 
 ### AI Security Assistant
 
-- **Tool-based read/write** (21 tools): 11 read tools (logs/stats/apps/rules/rulesets/settings/LLM configs/changes) + 10 write tools (rule & app CRUD, settings, log verdicts, report archiving, change rollback)
-- **Write confirmation**: every write operation pauses as a confirmation card and executes only after human approval; before/after snapshots are stored in `change_logs`
-- **One-click rollback**: any write operation can be reverted from its snapshot, fully audited
-- **Verdict loop**: mark false positives / missed detections in the log center → hand off to AI → AI suppresses the FP or adds coverage
-- **Audit built into the assistant**: security audit reports are a built-in prompt template; the assistant analyzes logs/stats and archives the report
-- Streaming (SSE): typewriter rendering with visible tool-call progress
+- Analysts and administrators can use 10 read tools. Administrators have 10 additional write tools for applications, rules, settings, verdicts, report archiving and rollback.
+- Text streams over SSE. Tool calls must occupy the entire reply. The initiating administrator must approve each write in the original session. Each approval can be used once. Pending approvals expire after 10 minutes or a process restart. Use session affinity with multiple instances.
+- Administrators can roll back changes from `change_logs` snapshots. Review conflicts before retrying. Rollback records cannot themselves be rolled back. Older snapshots can only restore application routes they recorded.
+- Operators can mark false positives and missed detections and send a log ID to the assistant. The log list refreshes and prompts for review if someone else has updated the verdict.
+- Disabling `ai_audit_enabled` turns off the audit and rule generation endpoints, related templates, AI writes to rule text and report archiving. Chat and read tools remain available. Archiving and deleting reports requires an administrator.
 
 ### Custom LLM Configuration
 
-- Providers: built-in default / OpenAI-compatible / Anthropic; base_url, API key (masked in API responses), model, temperature, max_tokens, top_p, extra JSON params
+- Supports the built-in model, OpenAI-compatible services and Anthropic. API responses mask keys. Per-model settings take precedence over global generation defaults. OpenAI-compatible requests select `max_tokens` or `max_completion_tokens` for the model.
 - Multiple configs, default switching, enable toggle, connection testing
 
 ### Application-Level Access Control
@@ -43,12 +44,13 @@
 - **Basic Auth**: bcrypt-hashed credentials, multiple accounts supported
 - **Path routing**: longest-prefix segment-boundary matching + `rewrite_prefix`, priority-based upstream dispatch
 - **Header rewriting**: request/response header set/remove with high-risk header blacklist
-- **Log recording**: configurable header capture modes (all/none/list), sensitive header masking, request body truncation
+- **Log recording** supports all, selected or no request headers. Authentication, cookie and session headers are always masked. Applications can mask additional headers. Review the sensitivity of request data before enabling truncated body logging.
 
 ### GeoIP Geolocation
 
 - Integrated MaxMind GeoLite2 City database for automatic client IP geolocation in logs
-- Upload `.mmdb` files manually or auto-download with a License Key
+- Administrators can upload a City `.mmdb` file up to 100 MiB or download it with a MaxMind account ID and license key. Optionally inject `MAXMIND_ACCOUNT_ID` and `MAXMIND_LICENSE_KEY` at runtime. See [MaxMind database updates](https://dev.maxmind.com/geoip/updating-databases/).
+- The default path is `data/geoip/GeoLite2-City.mmdb`. Compose uses the `neoaiwaf-geoip` volume. Mount `/app/data/geoip` in standalone containers. If you set `WAF_GEOIP_DB_PATH`, make its parent directory writable. Failed validation leaves the previous database in place.
 - Configurable GeoIP column in the log center
 
 ### UI & Experience
@@ -151,6 +153,18 @@ docker build -t neoaiwaf .
 docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env neoaiwaf
 ```
 
+### Upgrade checks
+
+Review alerts in global `detection` mode in staging before enforcing rules. Regex compatibility and scoring fixes can change the matches for existing rules. If an earlier sync removed default action `900001`, an administrator can force a resync of the affected official rule set and verify its scores and actions.
+
+Restoring applications and their routes involves multiple database writes. If the process exits during rollback, review the `rolling_back` records, application status and routes before proceeding.
+
+### Console image endpoint
+
+The console disables Next.js server-side image optimization and allows no remote image sources. Rebuild the image and replace every console instance, including those mounted under application slugs. Reloading gateway settings leaves the Next.js build unchanged.
+
+After deployment, check both `/_next/image` on the console and each mounted path, such as `/console/_next/image`. Anonymous requests should return 401. Requests with a valid session should reach Next.js and return 404. The login page and assets under `/_next/static/` should still load. Avoid blocking the same path for unrelated applications on a shared gateway.
+
 ---
 
 ## Directory Structure
@@ -170,7 +184,7 @@ docker run -d -p 80:80 -p 443:443 -p 5000:5000 --env-file .env neoaiwaf
 │   │   ├── i18n/                  # i18n (zh-CN/en-US packs + Provider)
 │   │   └── demo-shop/             # Demo business site
 │   └── storage/database/shared/   # Drizzle schema (run coze-coding-ai db upgrade after changes)
-├── crs-data/                      # CRS 4.28.0 assets: crs-rules.json + 25 .data files
+├── crs-data/                      # CRS 4.28.0 assets: crs-rules.json + 21 .data files
 ├── scripts/import-crs.mjs         # CRS tarball → crs-data importer (re-runnable)
 ├── docker/gateway/                # OpenResty edge (Dockerfile/nginx.conf/Lua)
 ├── AGENTS.md                      # Engineering guide (architecture/pitfalls/verification)

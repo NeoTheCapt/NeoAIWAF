@@ -2,12 +2,15 @@
 
 import { NextRequest } from "next/server";
 import { applyWriteTool, prepareWriteTool } from "@/lib/ai/tools";
+import { requireAdmin, isGuardFail } from "@/lib/auth/guard";
 import { fail, ok } from "@/lib/api";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function POST(_request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const auth = await requireAdmin(request);
+  if (isGuardFail(auth)) return auth.response;
   try {
     const { id } = await params;
     const prepared = await prepareWriteTool("rollback_change", { change_id: id });

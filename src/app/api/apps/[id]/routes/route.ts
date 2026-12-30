@@ -1,4 +1,7 @@
 import { NextRequest } from "next/server";
+import { requireAdmin, isGuardFail } from "@/lib/auth/guard";
+import { isUpstreamBase } from "@/lib/waf/app-config";
+import { replaceRoutes } from "../../replace-routes";
 import { ok, fail } from "@/lib/api";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { triggerGatewayReload } from "@/lib/waf/reload";
@@ -44,22 +47,29 @@ export async function PUT(
 ) {
   try {
     const { id } = await params;
+    const guard = await requireAdmin(request);
+    if (isGuardFail(guard)) return guard.response;
     const client = getSupabaseClient();
-    const { data: app } = await client.from("protected_apps").select("id").eq("id", id).maybeSingle();
+    const { data: app, error: appError } = await client.from("protected_apps").select("id").eq("id", id).maybeSingle();
+    if (appError) throw new Error(`查询应用失败：${appError.message}`);
     if (!app) return fail("应用不存在", 404);
 
     const body = (await request.json().catch(() => null)) as { items?: RouteInput[] } | null;
     if (!body || !Array.isArray(body.items)) return fail("items 必须为数组");
     if (body.items.length > 50) return fail("单应用路由规则最多 50 条");
 
-    const rows = [];
+    const rows: Array<RouteInput & { app_id: string }> = [];
     for (const [i, item] of body.items.entries()) {
+      if (!item || typeof item !== "object") return fail(`第 ${i + 1} 条：路由格式错误`);
       const pathPrefix = String(item.path_prefix ?? "").trim();
       const upstreamUrl = String(item.upstream_url ?? "").trim();
       if (!pathPrefix.startsWith("/")) return fail(`第 ${i + 1} 条：path_prefix 必须以 / 开头`);
       if (pathPrefix.length > 200) return fail(`第 ${i + 1} 条：path_prefix 过长`);
-      if (!/^https?:\/\//.test(upstreamUrl)) return fail(`第 ${i + 1} 条：upstream_url 必须是 http(s) 地址`);
+      if (!isUpstreamBase(upstreamUrl)) return fail(`第 ${i + 1} 条：上游需为 HTTP(S) 基地址`);
+      if (item.enabled !== undefined && typeof item.enabled !== "boolean") return fail(`第 ${i + 1} 条：启用状态无效`);
+      if (item.rewrite_prefix != null && typeof item.rewrite_prefix !== "string") return fail(`第 ${i + 1} 条：重写前缀格式错误`);
       const rewritePrefix = item.rewrite_prefix?.trim() || null;
+      if (rewritePrefix && rewritePrefix.length > 512) return fail(`第 ${i + 1} 条：重写前缀过长`);
       if (rewritePrefix && !rewritePrefix.startsWith("/")) return fail(`第 ${i + 1} 条：rewrite_prefix 必须以 / 开头`);
       rows.push({
         app_id: id,
@@ -71,15 +81,29 @@ export async function PUT(
       });
     }
 
-    const { error: delError } = await client.from("app_routes").delete().eq("app_id", id);
-    if (delError) return fail(`替换路由规则失败：${delError.message}`);
-    if (rows.length > 0) {
-      const { error: insError } = await client.from("app_routes").insert(rows);
-      if (insError) return fail(`写入路由规则失败：${insError.message}`);
-    }
-    triggerGatewayReload("路由规则更新");
+    await replaceRoutes({
+      async currentIds() {
+        const { data, error, count } = await client.from("app_routes")
+          .select("id", { count: "exact" }).eq("app_id", id);
+        if (error || data?.length !== count) throw new Error("读取原路由失败，已取消替换");
+        return data.map(r => r.id);
+      },
+      async insert() {
+        if (!rows.length) return [];
+        const { data, error } = await client.from("app_routes").insert(rows).select("id");
+        if (error) throw new Error(`写入路由规则失败：${error.message}`);
+        return data.map(r => r.id);
+      },
+      async remove(ids) {
+        const { error } = await client.from("app_routes").delete().eq("app_id", id).in("id", ids);
+        if (error) throw new Error(`删除路由规则失败：${error.message}`);
+      },
+    });
+    await triggerGatewayReload("路由规则更新");
     return ok({ count: rows.length });
   } catch (error) {
-    return fail(error instanceof Error ? error.message : "更新路由规则失败");
+    return fail(error instanceof Error ? error.message : "更新路由规则失败", 500);
   }
 }
+
+export const POST = PUT;

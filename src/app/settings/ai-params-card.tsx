@@ -1,7 +1,6 @@
 "use client";
 
-import { useState } from "react";
-import { toast } from "sonner";
+import type { SettingsForm } from "@/lib/waf/settings-form";
 
 import { useI18n } from "@/lib/i18n";
 import { Button } from "@/components/ui/button";
@@ -11,40 +10,15 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 
 interface Props {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  settings: any;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  setSettings: (fn: (prev: any) => any) => void;
-  saveKey: (key: string, value: unknown) => Promise<boolean>;
+  settings: SettingsForm;
+  update: (patch: Partial<SettingsForm>) => void;
+  saving: boolean;
+  dirty: boolean;
+  onSave: () => void;
 }
 
-export function AiParamsCard({ settings, setSettings, saveKey }: Props) {
+export function AiParamsCard({ settings, update, saving, dirty, onSave }: Props) {
   const { t } = useI18n();
-  const [saving, setSaving] = useState(false);
-
-  // fallback 与 store.ts DEFAULT_SETTINGS 保持一致
-  const maxToolRounds = Number(settings.ai_max_tool_rounds ?? 8);
-  const maxTokens = Number(settings.ai_max_tokens ?? 4096);
-  const temperature = Number(settings.ai_temperature ?? 0.3);
-  const contextMessages = Number(settings.ai_context_messages ?? 30);
-  const systemPrompt = String(settings.ai_system_prompt ?? "");
-
-  async function handleSave() {
-    setSaving(true);
-    const results = await Promise.all([
-      saveKey("ai_max_tool_rounds", maxToolRounds),
-      saveKey("ai_max_tokens", maxTokens),
-      saveKey("ai_temperature", temperature),
-      saveKey("ai_context_messages", contextMessages),
-      saveKey("ai_system_prompt", systemPrompt),
-    ]);
-    setSaving(false);
-    if (results.every(Boolean)) toast.success(t.settings.saved);
-    else toast.error(t.settings.saveFailed);
-  }
-
-  const update = (key: string, value: unknown) =>
-    setSettings((prev) => ({ ...prev, [key]: value }));
 
   return (
     <Card className="border-border bg-card">
@@ -63,8 +37,8 @@ export function AiParamsCard({ settings, setSettings, saveKey }: Props) {
               type="number"
               min={1}
               max={20}
-              value={maxToolRounds}
-              onChange={(e) => update("ai_max_tool_rounds", Number(e.target.value))}
+              value={settings.ai_max_tool_rounds}
+              onChange={(e) => update({ ai_max_tool_rounds: Number(e.target.value) })}
               className="h-8 border-input bg-raised font-mono text-[12.5px]"
             />
           </div>
@@ -77,8 +51,8 @@ export function AiParamsCard({ settings, setSettings, saveKey }: Props) {
               min={256}
               max={128000}
               step={256}
-              value={maxTokens}
-              onChange={(e) => update("ai_max_tokens", Number(e.target.value))}
+              value={settings.ai_max_tokens}
+              onChange={(e) => update({ ai_max_tokens: Number(e.target.value) })}
               className="h-8 border-input bg-raised font-mono text-[12.5px]"
             />
           </div>
@@ -91,8 +65,8 @@ export function AiParamsCard({ settings, setSettings, saveKey }: Props) {
               min={0}
               max={2}
               step={0.1}
-              value={temperature}
-              onChange={(e) => update("ai_temperature", Number(e.target.value))}
+              value={settings.ai_temperature}
+              onChange={(e) => update({ ai_temperature: Number(e.target.value) })}
               className="h-8 border-input bg-raised font-mono text-[12.5px]"
             />
           </div>
@@ -104,8 +78,8 @@ export function AiParamsCard({ settings, setSettings, saveKey }: Props) {
               type="number"
               min={5}
               max={200}
-              value={contextMessages}
-              onChange={(e) => update("ai_context_messages", Number(e.target.value))}
+              value={settings.ai_context_messages}
+              onChange={(e) => update({ ai_context_messages: Number(e.target.value) })}
               className="h-8 border-input bg-raised font-mono text-[12.5px]"
             />
           </div>
@@ -115,8 +89,8 @@ export function AiParamsCard({ settings, setSettings, saveKey }: Props) {
           <Label className="text-[12px]">{t.settings.aiSystemPrompt}</Label>
           <p className="text-[11px] text-muted-foreground">{t.settings.aiSystemPromptDesc}</p>
           <Textarea
-            value={systemPrompt}
-            onChange={(e) => update("ai_system_prompt", e.target.value)}
+            value={settings.ai_system_prompt}
+            onChange={(e) => update({ ai_system_prompt: e.target.value })}
             placeholder={t.settings.aiSystemPromptPlaceholder}
             className="min-h-[100px] border-input bg-raised font-mono text-[11.5px] leading-relaxed"
           />
@@ -125,8 +99,8 @@ export function AiParamsCard({ settings, setSettings, saveKey }: Props) {
         <div className="flex justify-end">
           <Button
             size="sm"
-            onClick={handleSave}
-            disabled={saving}
+            onClick={onSave}
+            disabled={saving || !dirty}
             className="h-8 text-[12px]"
           >
             {saving ? t.settings.saving : t.common.save}

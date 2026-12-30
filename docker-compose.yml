@@ -50,7 +50,9 @@ services:
       WAF_INTERNAL_TOKEN: "${WAF_INTERNAL_TOKEN:-}"
     volumes:
       - neoaiwaf-tls:/app/tls
+      - neoaiwaf-geoip:/app/data/geoip
     restart: unless-stopped
 
 volumes:
   neoaiwaf-tls:
+  neoaiwaf-geoip:

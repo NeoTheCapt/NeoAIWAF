@@ -35,7 +35,8 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const guard = await requireAdmin(request);
   if (isGuardFail(guard)) return guard.response;
-  const body = (await request.json()) as ConfigPayload;
+  const body = (await request.json().catch(() => null)) as ConfigPayload | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return fail("模型配置格式错误");
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const provider = typeof body.provider === "string" ? body.provider : "";
   if (!name) return fail("配置名称不能为空");

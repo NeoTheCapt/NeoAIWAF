@@ -13,11 +13,23 @@ local INSPECT_URL = os.getenv("WAF_INSPECT_URL") or "http://app:5100/__waf/inspe
 local INTERNAL_TOKEN = os.getenv("WAF_INTERNAL_TOKEN") or ""
 local MAX_BODY = 1048576  -- 与检测服务 1MB body 上限一致
 
+local function fail_json(status, msg)
+    ngx.status = status
+    ngx.header["Content-Type"] = "application/json; charset=utf-8"
+    ngx.print(cjson.encode({ error = msg, request_id = ngx.var.request_id }) or '{"error":"internal error"}')
+    return ngx.exit(status)
+end
+
 -- ---------- 请求要素采集 ----------
 local method = ngx.req.get_method()
+local headers, header_err = ngx.req.get_headers(100)
+if header_err == "truncated" then
+    return fail_json(431, "请求头数量超出检测上限")
+end
 
 local body = ""
-if method ~= "GET" and method ~= "HEAD" and method ~= "OPTIONS" then
+if ngx.var.content_length or ngx.var.http_transfer_encoding or
+   (method ~= "GET" and method ~= "HEAD" and method ~= "OPTIONS") then
     ngx.req.read_body()
     local data = ngx.req.get_body_data()
     -- 超过 client_body_buffer_size(1m) 的 body 落盘，get_body_data() 为 nil：按空处理（与检测服务截断语义一致）
@@ -26,7 +38,6 @@ if method ~= "GET" and method ~= "HEAD" and method ~= "OPTIONS" then
     end
 end
 
-local headers = ngx.req.get_headers(100)
 for k, v in pairs(headers) do
     if type(v) == "table" then
         headers[k] = table.concat(v, ", ")
@@ -37,7 +48,7 @@ local payload = cjson.encode({
     request_id = ngx.var.request_id,
     method     = method,
     uri        = ngx.var.request_uri,
-    host       = ngx.var.host,
+    host       = ngx.var.http_host or ngx.var.host,
     headers    = headers,
     body       = body,
     client_ip  = ngx.var.remote_addr,
@@ -56,20 +67,14 @@ local res, err = httpc:request_uri(INSPECT_URL, {
     method  = "POST",
     body    = payload,
     headers = req_headers,
+    keepalive_timeout = 10000,
+    keepalive_pool = 100,
 })
-
-local function fail_json(status, msg)
-    ngx.status = status
-    ngx.header["Content-Type"] = "application/json; charset=utf-8"
-    ngx.print(cjson.encode({ error = msg, request_id = ngx.var.request_id }) or '{"error":"internal error"}')
-    return ngx.exit(status)
-end
 
 if not res then
     ngx.log(ngx.ERR, "[waf] 检测服务调用失败: ", err)
     return fail_json(502, "WAF 检测服务不可用")
 end
-httpc:set_keepalive(10000, 100)
 
 if res.status ~= 200 then
     ngx.log(ngx.ERR, "[waf] 检测服务异常状态: ", res.status)
@@ -115,6 +120,9 @@ if d == "unavailable" then
 end
 
 -- allow / detect：设置动态上游，进入代理阶段
+if d ~= "allow" and d ~= "detect" then
+    return fail_json(502, "检测服务返回了未知决策")
+end
 if type(decision.upstream_url) ~= "string" or decision.upstream_url == "" then
     ngx.log(ngx.ERR, "[waf] 检测服务未返回 upstream_url")
     return fail_json(502, "WAF 检测服务响应缺少上游地址")

@@ -3,6 +3,7 @@
 import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
+import { isGuardFail, requireAdmin } from "@/lib/auth/guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -35,12 +36,15 @@ export async function GET(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
+  const auth = await requireAdmin(request);
+  if (isGuardFail(auth)) return auth.response;
   try {
     const id = request.nextUrl.searchParams.get("id");
     if (!id) return fail("缺少报告 ID");
     const client = getSupabaseClient();
-    const { error } = await client.from("audit_reports").delete().eq("id", id);
+    const { data, error } = await client.from("audit_reports").delete().eq("id", id).select("id").maybeSingle();
     if (error) throw new Error(`删除报告失败: ${error.message}`);
+    if (!data) return fail("报告不存在", 404);
     return ok({ deleted: true });
   } catch (err) {
     return fail(err instanceof Error ? err.message : "删除失败", 500);

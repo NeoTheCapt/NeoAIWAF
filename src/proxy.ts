@@ -1,31 +1,22 @@
 import { NextRequest, NextResponse } from "next/server";
-import { resolveAuth } from "@/lib/auth/guard";
+import { requireAuth, isGuardFail } from "@/lib/auth/guard";
+import { isPublicApi } from "@/lib/auth/paths";
 
 // Next 16 约定：proxy 恒为 Node.js runtime（无需 route segment config 声明）
-
-// 无需登录即可访问的 API 前缀
-const PUBLIC_API_PREFIXES = [
-  "/api/supabase-config", // 前端注入 Supabase 配置
-  "/api/auth/session", // 登录/注册后的会话同步（内部自行校验 token）
-  "/api/auth/event", // 登录失败等安全事件上报
-];
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  if (PUBLIC_API_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
+  if (isPublicApi(pathname)) {
     return NextResponse.next();
   }
 
-  const ctx = await resolveAuth(request);
-  if (!ctx) {
-    return NextResponse.json({ success: false, error: "未登录或登录已过期，请重新登录" }, { status: 401 });
-  }
-
+  const auth = await requireAuth(request);
+  if (isGuardFail(auth)) return auth.response;
   return NextResponse.next();
 }
 
 export const config = {
-  // 仅拦截管理后台 API；页面路由守卫由前端 AuthProvider/AppShell 承担
-  matcher: ["/api/:path*"],
+  // 网关已剥离应用 slug。即使以后重新启用图片优化，入口也必须先校验会话。
+  matcher: ["/api/:path*", "/_next/image"],
 };

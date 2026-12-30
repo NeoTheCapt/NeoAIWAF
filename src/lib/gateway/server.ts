@@ -4,22 +4,22 @@
 //   2. 首段路径匹配 protected_apps.slug   —— 沙箱预览模式（/<slug>/...）
 // 全部流量前置 WAF 检测：拦截返回 403，放行流式代理到下游上游应用。
 
-import { createServer, type IncomingMessage, type ServerResponse } from "http";
+import { createServer, STATUS_CODES, validateHeaderName, validateHeaderValue, type IncomingMessage, type ServerResponse } from "http";
 import { createServer as createHttpsServer, type ServerOptions as HttpsServerOptions } from "https";
-import { connect as netConnect } from "net";
+import { connect as netConnect, isIP } from "net";
 import { connect as tlsConnect, createSecureContext } from "tls";
 import type { Duplex } from "stream";
-import { Readable } from "stream";
+import { copyHeaders, forwardHttp, inspectBody } from "./http";
+import { normalizeMappedIp } from "@/lib/waf/ip-range";
+import { maskMatchedData } from "@/lib/waf/log-privacy";
 import { ensureSeed } from "@/lib/waf/seed";
 import {
   applyLogConfig,
   basicAuthChallenge,
   checkIpAcl,
   invalidateAppRoutesCache,
-  isHeaderOpsEmpty,
   loadAppRoutes,
   matchAppRoute,
-  normalizeHeaderOps,
   verifyBasicAuth,
 } from "@/lib/waf/access";
 import {
@@ -31,27 +31,14 @@ import {
   loadWafSettings,
   resolveRuleSetId,
 } from "@/lib/waf/store";
+import { effectiveRuleMode, ruleAction } from "@/lib/waf/mode";
 import { buildArgs, evaluateRequest } from "@/lib/waf/engine";
 import { writeWafLog } from "@/lib/waf/log";
-import { lookupGeoIp, getGeoIpStatus } from "@/lib/waf/geoip";
 import { blockPage, maintenancePage } from "@/lib/waf/block-page";
-import type { ProtectedApp, RuleMatch, WafRequestContext } from "@/lib/waf/types";
+import type { LogAction, ProtectedApp, RuleMatch, WafRequestContext } from "@/lib/waf/types";
 
 export const GATEWAY_PORT = Number(process.env.WAF_GATEWAY_PORT || 5100);
 export const GATEWAY_TLS_PORT = Number(process.env.WAF_GATEWAY_TLS_PORT || 5443);
-
-const HOP_BY_HOP = new Set([
-  "host",
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "content-length",
-]);
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1MB（inspect 兜底上限；应用级上限 max_body_kb 优先生效）
 
@@ -62,12 +49,6 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1MB（inspect 兜底上限；应用级上
  *  - custom：应用指定的自定义头（如 CF-Connecting-IP）
  * 取值缺失时回退到直连地址。
  */
-/** 归一化 IPv4-mapped IPv6（::ffff:x.x.x.x → x.x.x.x）：Node 双栈监听时 remoteAddress 常为此形式 */
-function normalizeMappedIp(ip: string): string {
-  const m = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip.trim());
-  return m ? m[1] : ip;
-}
-
 function resolveClientIp(
   app: ProtectedApp | undefined,
   headers: Record<string, string>,
@@ -134,22 +115,6 @@ function sendHtml(res: ServerResponse, status: number, html: string, extraHeader
   res.end(html);
 }
 
-async function readBody(req: IncomingMessage, maxBytes: number = MAX_BODY_BYTES): Promise<string> {
-  const method = req.method ?? "GET";
-  if (["GET", "HEAD", "OPTIONS"].includes(method)) return "";
-  const contentLength = parseInt(String(req.headers["content-length"] ?? "0"), 10);
-  if (contentLength > maxBytes) return "";
-  const chunks: Buffer[] = [];
-  let received = 0;
-  for await (const chunk of req) {
-    const buf = chunk as Buffer;
-    received += buf.length;
-    if (received > maxBytes) return "";
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks).toString("utf-8");
-}
-
 interface RouteMatch {
   app: ProtectedApp;
   /** 命中的路径前缀（slug 预览模式下为 /<slug>，域名模式下为空） */
@@ -160,9 +125,10 @@ interface RouteMatch {
 async function resolveRouteFromParts(hostHeader: string, pathname: string): Promise<RouteMatch | null> {
   const directory = await loadAppDirectory();
   // 1. Host 域名匹配（剥离端口）
-  const host = hostHeader.split(":")[0].toLowerCase();
+  const authority = hostHeader.trim().toLowerCase();
+  const host = authority.replace(/:\d+$/, "");
   if (host) {
-    const byDomain = directory.byDomain.get(host);
+    const byDomain = directory.byDomain.get(authority) ?? directory.byDomain.get(host);
     if (byDomain) return { app: byDomain, prefix: "" };
   }
   // 2. slug 路径回退（沙箱预览）
@@ -201,7 +167,7 @@ interface WafContextParts {
 
 /** 构造统一的 WAF 检测上下文（网关代理路径与 /__waf/inspect 检测端点共用） */
 function buildWafContext(parts: WafContextParts): WafRequestContext {
-  const cookies: Record<string, string> = {};
+  const cookies: Record<string, string> = Object.create(null);
   for (const pair of (parts.headers["cookie"] ?? "").split(";")) {
     const idx = pair.indexOf("=");
     if (idx > 0) cookies[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
@@ -222,7 +188,7 @@ function buildWafContext(parts: WafContextParts): WafRequestContext {
 }
 
 interface RuleEvaluation {
-  blocked: boolean;
+  action: LogAction;
   blockStatus: number;
   matches: RuleMatch[];
 }
@@ -231,17 +197,18 @@ interface RuleEvaluation {
 async function evaluateWithRules(app: ProtectedApp, wafCtx: WafRequestContext): Promise<RuleEvaluation> {
   try {
     const settings = await loadWafSettings();
-    if (settings.engineMode !== "on") {
-      return { blocked: false, blockStatus: 403, matches: [] };
+    const mode = effectiveRuleMode(settings.engineMode, app.mode);
+    if (mode === "off") {
+      return { action: "passed", blockStatus: 403, matches: [] };
     }
     const ruleSetId = await resolveRuleSetId(app.rule_set_id);
-    if (!ruleSetId) return { blocked: false, blockStatus: 403, matches: [] };
-    const { ruleChains, defaultAction } = await loadCompiledRules(ruleSetId);
-    const result = evaluateRequest(wafCtx, ruleChains, defaultAction);
-    return { blocked: result.blocked, blockStatus: result.status, matches: result.matches };
+    if (!ruleSetId) return { action: "passed", blockStatus: 403, matches: [] };
+    const { plan, defaultAction } = await loadCompiledRules(ruleSetId);
+    const result = evaluateRequest(wafCtx, plan, defaultAction, settings);
+    return { action: ruleAction(mode, result), blockStatus: result.status, matches: result.matches };
   } catch (err) {
     console.error(`[waf-gateway] 规则评估失败: ${err instanceof Error ? err.message : String(err)}`);
-    return { blocked: false, blockStatus: 403, matches: [] };
+    return { action: "passed", blockStatus: 403, matches: [] };
   }
 }
 
@@ -302,23 +269,15 @@ async function evaluateAccessDeny(
       headers: { "www-authenticate": basicAuthChallenge(app.basic_auth) },
     };
   }
+  if (headers.upgrade && (headers.upgrade.toLowerCase() !== "websocket" || !app.ws_enabled)) {
+    return {
+      status: 403,
+      body: blockPage(requestId, "应用未启用此协议升级", null, customBlock),
+      ruleName: "协议升级限制",
+      matchedData: null,
+    };
+  }
   return null;
-}
-
-/**
- * 解析最终代理目标：先按 app_routes 最长前缀匹配，命中则使用路由上游并按
- * rewrite_prefix 重写路径；未命中回退应用默认 upstream_url 与原路径。
- */
-async function resolveProxyTarget(
-  app: ProtectedApp,
-  pathname: string,
-  queryString: string,
-): Promise<{ upstreamBase: string; upstreamUrl: string }> {
-  const routes = await loadAppRoutes(app.id);
-  const routeMatch = matchAppRoute(routes, pathname);
-  const upstreamBase = routeMatch?.upstreamBase ?? resolveUpstreamBase(app);
-  const path = routeMatch?.rewrittenPath ?? pathname;
-  return { upstreamBase, upstreamUrl: `${upstreamBase}${path}${queryString ? `?${queryString}` : ""}` };
 }
 
 /** 按应用 log_config 生成日志 headers/body 字段（过滤 + 敏感头遮罩 + 截断） */
@@ -326,12 +285,9 @@ function logFieldsFor(
   app: ProtectedApp,
   headers: Record<string, string>,
   bodyText: string,
-  clientIp: string,
-): { headers: Record<string, string> | null; requestBody: string | null; geoip: ReturnType<typeof lookupGeoIp> } {
+) {
   const fields = applyLogConfig(app.log_config, headers, bodyText);
-  const status = getGeoIpStatus();
-  const geoip = status.loaded ? lookupGeoIp(clientIp) : null;
-  return { headers: fields.headers, requestBody: fields.body, geoip };
+  return { headers: fields.headers, requestBody: fields.body };
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -394,7 +350,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // 与 inspect 端点共用同一判定逻辑（下方 evaluateAccessDeny）
   const aclDeny = await evaluateAccessDeny(app, clientIp, headers, requestId);
   if (aclDeny) {
-    const logFields = applyLogConfig(app.log_config, headers, "");
+    req.resume();
     await writeWafLog({
       appId: app.id,
       requestId,
@@ -407,9 +363,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       matchedData: aclDeny.matchedData,
       statusCode: aclDeny.status,
       latencyMs: Date.now() - startedAt,
-      headers: logFields.headers,
-      requestBody: logFields.body,
-      geoip: getGeoIpStatus().loaded ? lookupGeoIp(clientIp) : null,
+      ...logFieldsFor(app, headers, ""),
     });
     sendHtml(res, aclDeny.status, aclDeny.body, {
       "x-waf-request-id": requestId,
@@ -418,19 +372,22 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  const bodyText = await readBody(req, appBodyLimit(app));
+  const body = await inspectBody(req, appBodyLimit(app));
+  const bodyText = body.text;
 
   const wafCtx = buildWafContext({ method, restPath, queryString, headers, bodyText, clientIp });
 
   // ---- 规则检测 ----
-  const { blocked, blockStatus, matches } = await evaluateWithRules(app, wafCtx);
+  const { action, blockStatus, matches } = await evaluateWithRules(app, wafCtx);
 
   const firstMatch = matches[0] ?? null;
-  const isDetectionMode = app.mode === "detection";
-  const matchedData = firstMatch ? `${firstMatch.variable} => ${firstMatch.matchedValue}` : null;
+  const matchedData = firstMatch
+    ? maskMatchedData(`${firstMatch.variable} => ${firstMatch.matchedValue}`, app.log_config)
+    : null;
 
   // ---- 拦截（防护模式） ----
-  if (blocked && !isDetectionMode) {
+  if (action === "blocked") {
+    if (!body.complete) req.resume();
     await writeWafLog({
       appId: app.id,
       requestId,
@@ -446,7 +403,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       matchedData,
       statusCode: blockStatus,
       latencyMs: Date.now() - startedAt,
-      ...logFieldsFor(app, headers, bodyText, clientIp),
+      ...logFieldsFor(app, headers, bodyText),
     });
     const wafSettings = await loadWafSettings();
     sendHtml(res, blockStatus, blockPage(requestId, firstMatch?.msg ?? "未知规则", firstMatch?.ruleId ?? 0, wafSettings.blockPageHtml || undefined), {
@@ -456,88 +413,48 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   // ---- 转发下游上游应用（先匹配应用内路径路由规则） ----
-  const { upstreamBase, upstreamUrl } = await resolveProxyTarget(app, restPath, queryString);
-
-  const forwardHeaders = new Headers();
-  const reqRemove = new Set((app.header_ops?.request_remove ?? []).map((h) => h.toLowerCase()));
-  for (const [key, value] of Object.entries(headers)) {
-    if (!HOP_BY_HOP.has(key) && !reqRemove.has(key)) forwardHeaders.set(key, value);
-  }
-  forwardHeaders.set("host", resolveUpstreamHost(app, req.headers.host ?? "", new URL(upstreamBase).host));
-  forwardHeaders.set("x-forwarded-for", clientIp);
-  forwardHeaders.set("x-real-ip", clientIp);
-  forwardHeaders.set("x-forwarded-proto", url.protocol.replace(":", ""));
-  forwardHeaders.set("x-waf-request-id", requestId);
+  const { upstreamBase, requestUri } = await resolveUpstreamForApp(app, restPath, queryString);
+  const target = new URL(upstreamBase + requestUri);
+  const forwardHeaders = copyHeaders(req, app.header_ops?.request_remove);
+  forwardHeaders.host = resolveUpstreamHost(app, req.headers.host ?? "", target.host);
+  forwardHeaders["x-forwarded-for"] = clientIp;
+  forwardHeaders["x-real-ip"] = clientIp;
+  forwardHeaders["x-forwarded-proto"] = "encrypted" in req.socket && req.socket.encrypted ? "https" : "http";
+  forwardHeaders["x-waf-request-id"] = requestId;
   for (const [key, value] of Object.entries(app.header_ops?.request_set ?? {})) {
-    forwardHeaders.set(key, value);
+    forwardHeaders[key.toLowerCase()] = value;
   }
 
-  let upstreamResponse: Response;
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), appTimeoutMs(app));
-    upstreamResponse = await fetch(upstreamUrl, {
-      method,
-      headers: forwardHeaders,
-      body: bodyText || undefined,
-      redirect: "manual",
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
-  } catch (err) {
-    await writeWafLog({
-      appId: app.id,
-      requestId,
-      clientIp,
-      method,
-      uri: wafCtx.requestUri,
-      userAgent,
-      action: "passed",
-      statusCode: 502,
-      latencyMs: Date.now() - startedAt,
-      matchedData: `upstream_error: ${err instanceof Error ? err.message : String(err)}`,
-      ...logFieldsFor(app, headers, bodyText, clientIp),
-    });
-    sendJson(res, 502, { error: "上游应用连接失败 (Bad Gateway)" });
-    return;
-  }
-
-  // ---- 记录放行/检测日志 ----
-  await writeWafLog({
+  const forwardLog = {
     appId: app.id,
     requestId,
     clientIp,
     method,
     uri: wafCtx.requestUri,
     userAgent,
-    action: matches.length > 0 ? "detected" : "passed",
+    action,
     matchedRuleId: firstMatch?.ruleId ?? null,
     matchedRuleName: firstMatch?.msg ?? null,
     category: firstMatch?.category ?? null,
     severity: firstMatch?.severity ?? null,
     matchedData,
-    statusCode: upstreamResponse.status,
-    latencyMs: Date.now() - startedAt,
-    ...logFieldsFor(app, headers, bodyText, clientIp),
-  });
+    ...logFieldsFor(app, headers, bodyText),
+  };
 
-  // ---- 透传响应（流式） ----
-  const responseHeaders: Record<string, string> = {};
-  upstreamResponse.headers.forEach((value, key) => {
-    const lower = key.toLowerCase();
-    if (!["connection", "transfer-encoding", "content-encoding", "content-length"].includes(lower)) {
-      responseHeaders[key] = value;
-    }
-  });
-  responseHeaders["x-waf-request-id"] = requestId;
-  responseHeaders["x-waf-engine"] = "neoaiwaf";
-  for (const key of app.header_ops?.response_remove ?? []) delete responseHeaders[key.toLowerCase()];
-  for (const [key, value] of Object.entries(app.header_ops?.response_set ?? {})) responseHeaders[key] = value;
-  res.writeHead(upstreamResponse.status, responseHeaders);
-  if (upstreamResponse.body) {
-    Readable.fromWeb(upstreamResponse.body as import("stream/web").ReadableStream).pipe(res);
-  } else {
-    res.end();
+  try {
+    await forwardHttp(req, res, {
+      url: target, headers: forwardHeaders, requestId, body, ops: app.header_ops, timeout: appTimeoutMs(app),
+    });
+    await writeWafLog({ ...forwardLog, statusCode: res.statusCode, latencyMs: Date.now() - startedAt });
+  } catch (err) {
+    if (!res.headersSent && !res.destroyed) sendJson(res, 502, { error: "上游应用连接失败 (Bad Gateway)" });
+    else if (!res.writableEnded) res.destroy();
+    await writeWafLog({
+      ...forwardLog,
+      statusCode: res.headersSent ? res.statusCode : 502,
+      latencyMs: Date.now() - startedAt,
+      matchedData: matchedData ?? `upstream_error: ${err instanceof Error ? err.message : "连接中断"}`,
+    });
   }
 }
 
@@ -572,22 +489,31 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
 
   let payload: InspectPayload;
   try {
-    const raw = await readBody(req, 2 * MAX_BODY_BYTES);
-    payload = JSON.parse(raw || "{}") as InspectPayload;
+    const raw = await inspectBody(req, 2 * MAX_BODY_BYTES);
+    if (!raw.complete) {
+      req.resume();
+      sendJson(res, 413, { error: "检测请求过大" });
+      return;
+    }
+    payload = JSON.parse(raw.text || "{}") as InspectPayload;
   } catch {
     sendJson(res, 400, { error: "请求体不是合法 JSON" });
     return;
   }
-  if (!payload.uri || typeof payload.uri !== "string") {
+  if (!payload || typeof payload.uri !== "string" || !payload.uri.startsWith("/") || !URL.canParse(payload.uri, "http://inspect.internal")) {
     sendJson(res, 400, { error: "缺少 uri 字段" });
     return;
   }
+  sendJson(res, 200, await inspectRequest(payload, true));
+}
 
+/** 外置检测与 Node WebSocket 握手走同一条决策链。容器别名仅供外置网关使用。 */
+async function inspectRequest(payload: InspectPayload, external: boolean) {
   const startedAt = Date.now();
   const requestId = payload.request_id || crypto.randomUUID();
   const method = String(payload.method ?? "GET").toUpperCase();
   const hostHeader = String(payload.host ?? "");
-  const url = new URL(payload.uri, "http://inspect.internal");
+  const url = new URL(payload.uri ?? "/", "http://inspect.internal");
   const queryString = url.search.startsWith("?") ? url.search.slice(1) : "";
 
   const headers: Record<string, string> = {};
@@ -598,8 +524,7 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
   const userAgent = headers["user-agent"] ?? "";
   const route = await resolveRouteFromParts(hostHeader, url.pathname);
   if (!route) {
-    sendJson(res, 200, { decision: "no_route", request_id: requestId, status: 404 });
-    return;
+    return { decision: "no_route" as const, request_id: requestId, status: 404 };
   }
   const { app } = route;
   // 真实客户端 IP：与一体化模式同一语义，按应用 real_ip_header 配置从透传头
@@ -608,8 +533,7 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
   // 直接使用会导致日志与检测的来源 IP 全部失真。
   const clientIp = resolveClientIp(app, headers, payloadClientIp || "127.0.0.1");
   if (!app.enabled) {
-    sendJson(res, 200, { decision: "unavailable", request_id: requestId, status: 503, app: { name: app.name } });
-    return;
+    return { decision: "unavailable" as const, request_id: requestId, status: 503, app: { name: app.name } };
   }
 
   // ---- 访问控制阶段（维护模式 / IP ACL / Basic Auth，先于 WAF 引擎与 body 处理） ----
@@ -630,10 +554,10 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
       severity: null,
       statusCode: aclDenied.status,
       latencyMs: Date.now() - startedAt,
-      ...logFieldsFor(app, headers, "", clientIp),
+      ...logFieldsFor(app, headers, ""),
     });
-    sendJson(res, 200, {
-      decision: "block",
+    return {
+      decision: "block" as const,
       request_id: requestId,
       block: {
         status: aclDenied.status,
@@ -642,19 +566,20 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
         html: aclDenied.body,
         extra_headers: aclDenied.headers,
       },
-    });
-    return;
+    };
   }
 
-  const bodyText = typeof payload.body === "string" ? payload.body.slice(0, appBodyLimit(app)) : "";
+  const bodyText = typeof payload.body === "string" && Buffer.byteLength(payload.body) <= appBodyLimit(app)
+    ? payload.body : "";
 
   const restPath = route.prefix ? url.pathname.slice(route.prefix.length) || "/" : url.pathname;
   const wafCtx = buildWafContext({ method, restPath, queryString, headers, bodyText, clientIp });
-  const { blocked, blockStatus, matches } = await evaluateWithRules(app, wafCtx);
+  const { action, blockStatus, matches } = await evaluateWithRules(app, wafCtx);
 
   const firstMatch = matches[0] ?? null;
-  const isDetectionMode = app.mode === "detection";
-  const matchedData = firstMatch ? `${firstMatch.variable} => ${firstMatch.matchedValue}` : null;
+  const matchedData = firstMatch
+    ? maskMatchedData(`${firstMatch.variable} => ${firstMatch.matchedValue}`, app.log_config)
+    : null;
   const latencyMs = Date.now() - startedAt;
   const logBase = {
     appId: app.id,
@@ -669,15 +594,15 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
     severity: firstMatch?.severity ?? null,
     matchedData,
     latencyMs,
-    ...logFieldsFor(app, headers, bodyText, clientIp),
+    ...logFieldsFor(app, headers, bodyText),
   };
 
   // ---- 拦截（防护模式命中） ----
-  if (blocked && !isDetectionMode) {
+  if (action === "blocked") {
     await writeWafLog({ ...logBase, action: "blocked", statusCode: blockStatus });
     const wafSettings = await loadWafSettings();
-    sendJson(res, 200, {
-      decision: "block",
+    return {
+      decision: "block" as const,
       request_id: requestId,
       block: {
         status: blockStatus,
@@ -685,31 +610,28 @@ async function handleInspect(req: IncomingMessage, res: ServerResponse): Promise
         msg: firstMatch?.msg ?? "未知规则",
         html: blockPage(requestId, firstMatch?.msg ?? "未知规则", firstMatch?.ruleId ?? 0, wafSettings.blockPageHtml || undefined),
       },
-    });
-    return;
+    };
   }
 
   // ---- 放行 / 检测放行：路径路由匹配后返回上游地址（接入层直接代理，不再经 Node 转发） ----
   await writeWafLog({
     ...logBase,
-    action: matches.length > 0 ? "detected" : "passed",
+    action,
     statusCode: null, // 上游响应码由接入层 nginx access log 记录
   });
-  const routes = await loadAppRoutes(app.id);
-  const routeMatch = matchAppRoute(routes, restPath);
-  const upstreamBase = routeMatch?.upstreamBase ?? resolveUpstreamBase(app);
-  const requestUri = (routeMatch?.rewrittenPath ?? restPath) + (queryString ? `?${queryString}` : "");
-  sendJson(res, 200, {
-    decision: matches.length > 0 ? "detect" : "allow",
+  const { upstreamBase, requestUri } = await resolveUpstreamForApp(app, restPath, queryString);
+  return {
+    decision: action === "detected" ? "detect" as const : "allow" as const,
     request_id: requestId,
-    upstream_url: resolveInspectUpstream(upstreamBase, requestUri),
+    upstream_url: external ? resolveInspectUpstream(upstreamBase, requestUri) : upstreamBase + requestUri,
     upstream_host: resolveUpstreamHost(app, hostHeader, new URL(upstreamBase).host),
+    ...(!external ? { timeout: appTimeoutMs(app), clientIp } : {}),
     request_headers_set: app.header_ops?.request_set ?? {},
     request_headers_remove: app.header_ops?.request_remove ?? [],
     response_headers_set: app.header_ops?.response_set ?? {},
     response_headers_remove: app.header_ops?.response_remove ?? [],
     app: { id: app.id, slug: app.slug, mode: app.mode },
-  });
+  };
 }
 
 /** inspect 模式上游地址：回环地址按 WAF_UPSTREAM_LOOPBACK_ALIAS 重写（compose 中为 app 容器服务名） */
@@ -719,7 +641,7 @@ function resolveInspectUpstream(upstreamBase: string, requestUri: string): strin
     try {
       const u = new URL(upstreamBase);
       if (["127.0.0.1", "localhost", "::1", "[::1]"].includes(u.hostname)) {
-        return `${u.protocol}//${alias}${u.port ? `:${u.port}` : ""}${requestUri}`;
+        return `${u.protocol}//${alias}${u.port ? `:${u.port}` : ""}${u.pathname.replace(/\/+$/, "")}${requestUri}`;
       }
     } catch {
       // 非标准 URL 时原样返回
@@ -752,54 +674,81 @@ async function handleUpgrade(
   socket: Duplex,
   head: Buffer,
 ): Promise<void> {
+  socket.once("error", () => socket.destroy());
+  const reject = (status: number, requestId: string, challenge?: string) => {
+    const fields = [
+      `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? "Error"}`, "Connection: close", "Content-Length: 0",
+      `X-WAF-Request-Id: ${requestId}`,
+    ];
+    if (challenge) fields.push(`WWW-Authenticate: ${challenge}`);
+    socket.end([...fields, "", ""].join("\r\n"));
+  };
+  const requestId = crypto.randomUUID();
   try {
-    const hostHeader = req.headers.host ?? "";
-    const url = new URL(req.url ?? "/", "http://internal");
-    const route = await resolveRouteFromParts(hostHeader, url.pathname);
-    if (!route || !route.app.enabled || !route.app.ws_enabled) {
-      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-      socket.destroy();
+    if (req.method !== "GET" || req.headers.upgrade?.toLowerCase() !== "websocket") {
+      reject(403, requestId);
       return;
     }
-    const app = route.app;
-    const upstream = new URL(app.upstream_url);
+    const headers: Record<string, string> = Object.create(null);
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (typeof value === "string") headers[name] = value;
+    }
+    const decision = await inspectRequest({
+      uri: req.url, request_id: requestId, method: req.method, host: req.headers.host,
+      headers, client_ip: req.socket.remoteAddress,
+    }, false);
+    if (socket.destroyed) return;
+    if (decision.decision === "block") {
+      const challenge = "extra_headers" in decision.block ? decision.block.extra_headers?.["www-authenticate"] : undefined;
+      reject(decision.block.status, requestId, challenge);
+      return;
+    }
+    if (decision.decision === "no_route" || decision.decision === "unavailable") {
+      reject(decision.status, requestId);
+      return;
+    }
+    const upstream = new URL(decision.upstream_url);
+    const host = upstream.hostname.replace(/^\[|\]$/g, "");
     const isTls = upstream.protocol === "https:";
     const port = Number(upstream.port) || (isTls ? 443 : 80);
-    let path = req.url ?? "/";
-    if (route.prefix && path.startsWith(route.prefix)) {
-      path = path.slice(route.prefix.length) || "/";
+    const lines = [`GET ${upstream.pathname}${upstream.search} HTTP/1.1`];
+    const forward = copyHeaders(req, decision.request_headers_remove);
+    forward.host = decision.upstream_host;
+    forward.connection = "Upgrade";
+    forward.upgrade = "websocket";
+    forward["x-waf-request-id"] = requestId;
+    forward["x-real-ip"] = decision.clientIp;
+    forward["x-forwarded-for"] = decision.clientIp;
+    forward["x-forwarded-proto"] = "encrypted" in req.socket && req.socket.encrypted ? "https" : "http";
+    delete forward["content-length"];
+    for (const [key, value] of Object.entries(decision.request_headers_set)) forward[key.toLowerCase()] = value;
+    for (const [name, value] of Object.entries(forward)) {
+      if (value === undefined) continue;
+      validateHeaderName(name);
+      for (const entry of Array.isArray(value) ? value : [String(value)]) {
+        validateHeaderValue(name, entry);
+        lines.push(`${name}: ${entry}`);
+      }
     }
     const upstreamSocket = isTls
-      ? tlsConnect({ host: upstream.hostname, port, servername: upstream.hostname, timeout: 10_000 })
-      : netConnect({ host: upstream.hostname, port, timeout: 10_000 });
-    upstreamSocket.on("timeout", () => {
-      upstreamSocket.destroy();
-      socket.destroy();
-    });
-    upstreamSocket.on("connect", () => {
-      const lines = [`${req.method ?? "GET"} ${path} HTTP/${req.httpVersion}`];
-      for (const [key, value] of Object.entries(req.headers)) {
-        if (key.toLowerCase() === "host") continue;
-        if (Array.isArray(value)) {
-          for (const item of value) lines.push(`${key}: ${item}`);
-        } else if (value) {
-          lines.push(`${key}: ${value}`);
-        }
-      }
-      lines.push(`Host: ${resolveUpstreamHost(app, hostHeader, upstream.host)}`);
-      lines.push("", "");
-      upstreamSocket.write(lines.join("\r\n"));
-      if (head?.length) upstreamSocket.write(head);
-      socket.pipe(upstreamSocket).pipe(socket);
-    });
+      ? tlsConnect({ host, port, servername: isIP(host) ? undefined : host })
+      : netConnect({ host, port });
     const destroyBoth = () => {
       socket.destroy();
       upstreamSocket.destroy();
     };
-    socket.on("error", destroyBoth);
-    upstreamSocket.on("error", destroyBoth);
+    socket.once("close", () => upstreamSocket.destroy());
+    upstreamSocket.once("close", () => socket.destroy());
+    upstreamSocket.once("error", destroyBoth);
+    upstreamSocket.setTimeout(decision.timeout ?? 30_000, destroyBoth);
+    upstreamSocket.once(isTls ? "secureConnect" : "connect", () => {
+      upstreamSocket.setTimeout(0);
+      upstreamSocket.write([...lines, "", ""].join("\r\n"), "latin1");
+      if (head?.length) upstreamSocket.write(head);
+      socket.pipe(upstreamSocket).pipe(socket);
+    });
   } catch {
-    socket.destroy();
+    if (!socket.destroyed) reject(502, requestId);
   }
 }
 

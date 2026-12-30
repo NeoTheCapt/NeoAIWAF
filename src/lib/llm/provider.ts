@@ -51,6 +51,12 @@ export interface ChatMessage {
 export interface ChatParams {
   temperature?: number;
   maxTokens?: number;
+  signal?: AbortSignal;
+}
+
+function modelSignal(signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(120_000);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 /** 当前生效配置：null 表示平台默认（内置模型服务） */
@@ -167,7 +173,7 @@ async function openaiRequest(
   } else {
     delete body.reasoning_effort;
   }
-  const signal = AbortSignal.timeout(120_000);
+  const signal = modelSignal(params.signal);
   const send = () => fetch(openaiUrl(row.base_url ?? "", "/chat/completions"), {
     method: "POST",
     headers: {
@@ -235,7 +241,7 @@ async function anthropicRequest(
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(120_000),
+    signal: modelSignal(params.signal),
   });
   if (!response.ok) {
     throw new Error(upstreamErrorText(response.status, await response.text()));
@@ -262,6 +268,7 @@ async function* cozeStream(request: NextRequest, messages: ChatMessage[], params
     { temperature: params.temperature }
   );
   for await (const chunk of stream) {
+    request.signal.throwIfAborted();
     if (chunk.content) yield chunk.content.toString();
   }
 }
@@ -275,12 +282,6 @@ async function cozeInvoke(request: NextRequest, messages: ChatMessage[], params:
   return result.content?.toString() ?? "";
 }
 
-// ---- AI 调用日志辅助 ----
-
-function summarizeMessages(messages: ChatMessage[]): string {
-  return messages.map((m) => `[${m.role}] ${m.content.slice(0, 500)}`).join("\n").slice(0, 2000);
-}
-
 // ---- 统一入口 ----
 
 export async function chatStream(
@@ -288,9 +289,10 @@ export async function chatStream(
   messages: ChatMessage[],
   params: ChatParams = {}
 ): Promise<{ stream: AsyncGenerator<string>; provider: LLMProvider; modelLabel: string }> {
+  request.signal.throwIfAborted();
   const active = await resolveActiveConfig();
   const startTime = Date.now();
-  if (!active) {
+  if (!active || active.provider === "coze-default") {
     const modelLabel = "平台内置模型";
     const stream = cozeStream(request, messages, params);
     return { stream: wrapStreamWithLogging(stream, "coze-default", modelLabel, messages, startTime), provider: "coze-default", modelLabel };
@@ -299,6 +301,7 @@ export async function chatStream(
   const merged: ChatParams = {
     temperature: active.temperature ?? params.temperature,
     maxTokens: active.max_tokens ?? params.maxTokens,
+    signal: request.signal,
   };
   const modelLabel = `${active.name} (${active.model})`;
   const rawStream = active.provider === "anthropic"
@@ -343,19 +346,21 @@ export async function chatInvoke(
   messages: ChatMessage[],
   params: ChatParams = {}
 ): Promise<string> {
+  request.signal.throwIfAborted();
   const active = await resolveActiveConfig();
   const startTime = Date.now();
   const modelLabel = active ? `${active.name} (${active.model})` : "平台内置模型";
   const provider: LLMProvider = active?.provider ?? "coze-default";
   try {
     let result: string;
-    if (!active) {
+    if (!active || active.provider === "coze-default") {
       result = await cozeInvoke(request, messages, params);
     } else {
       // 分层合并：模型配置字段优先，调用方传入（全局默认）兜底
       const merged: ChatParams = {
         temperature: active.temperature ?? params.temperature,
         maxTokens: active.max_tokens ?? params.maxTokens,
+        signal: request.signal,
       };
       result = active.provider === "anthropic"
         ? await anthropicInvoke(active, messages, merged)

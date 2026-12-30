@@ -2,37 +2,26 @@
 
 import { useState } from "react";
 import { RotateCcw } from "lucide-react";
-import { toast } from "sonner";
+import type { SettingsForm } from "@/lib/waf/settings-form";
 
 import { useI18n } from "@/lib/i18n";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+
+type PageKey = "block_page_html" | "maintenance_page_html";
 interface Props {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  settings: any;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  setSettings: (fn: (prev: any) => any) => void;
-  saveKey: (key: string, value: unknown) => Promise<boolean>;
+  settings: SettingsForm;
+  update: (patch: Partial<SettingsForm>) => void;
+  saving: boolean;
+  onSave: (key: PageKey, reset?: boolean) => void;
 }
 
-export function CustomPagesCard({ settings, setSettings, saveKey }: Props) {
+export function CustomPagesCard({ settings, update, saving, onSave }: Props) {
   const { t } = useI18n();
   const [preview, setPreview] = useState<string | null>(null);
-
-  const blockHtml = String(settings.block_page_html ?? "");
-  const maintenanceHtml = String(settings.maintenance_page_html ?? "");
-
-  async function handleReset(key: string) {
-    const ok = await saveKey(key, "");
-    if (ok) toast.success(t.settings.customPageReset);
-  }
-
-  async function handleSave(key: string, value: string) {
-    const ok = await saveKey(key, value);
-    if (ok) toast.success(t.settings.saved);
-  }
+  const { block_page_html: blockHtml, maintenance_page_html: maintenanceHtml } = settings;
 
   return (
     <Card className="border-border bg-card">
@@ -60,7 +49,8 @@ export function CustomPagesCard({ settings, setSettings, saveKey }: Props) {
                 variant="ghost"
                 size="sm"
                 className="h-7 text-[11px]"
-                onClick={() => handleReset("block_page_html")}
+                disabled={saving}
+                onClick={() => onSave("block_page_html", true)}
               >
                 <RotateCcw className="mr-1 h-3 w-3" />
                 {t.settings.customPageReset}
@@ -70,9 +60,8 @@ export function CustomPagesCard({ settings, setSettings, saveKey }: Props) {
           <p className="text-[11px] text-muted-foreground">{t.settings.blockPageDesc}</p>
           <Textarea
             value={blockHtml}
-            onChange={(e) =>
-              setSettings((prev) => ({ ...prev, block_page_html: e.target.value }))
-            }
+            disabled={saving}
+            onChange={(e) => update({ block_page_html: e.target.value })}
             placeholder={t.settings.customPagePlaceholder}
             className="min-h-[120px] border-input bg-raised font-mono text-[11.5px] leading-relaxed"
           />
@@ -81,7 +70,8 @@ export function CustomPagesCard({ settings, setSettings, saveKey }: Props) {
               size="sm"
               variant="outline"
               className="h-7 text-[11px]"
-              onClick={() => handleSave("block_page_html", blockHtml)}
+              disabled={saving}
+              onClick={() => onSave("block_page_html")}
             >
               {t.settings.customPageSave}
             </Button>
@@ -89,10 +79,10 @@ export function CustomPagesCard({ settings, setSettings, saveKey }: Props) {
           {preview === "block" && (
             <div className="rounded border border-border bg-raised p-2">
               <iframe
-                srcDoc={blockHtml || "<p style='color:#888'>Empty template</p>"}
+                srcDoc={blockHtml}
                 sandbox=""
                 className="h-[300px] w-full rounded bg-white"
-                title="Block page preview"
+                title={t.settings.blockPageTitle}
               />
             </div>
           )}
@@ -115,7 +105,8 @@ export function CustomPagesCard({ settings, setSettings, saveKey }: Props) {
                 variant="ghost"
                 size="sm"
                 className="h-7 text-[11px]"
-                onClick={() => handleReset("maintenance_page_html")}
+                disabled={saving}
+                onClick={() => onSave("maintenance_page_html", true)}
               >
                 <RotateCcw className="mr-1 h-3 w-3" />
                 {t.settings.customPageReset}
@@ -125,9 +116,8 @@ export function CustomPagesCard({ settings, setSettings, saveKey }: Props) {
           <p className="text-[11px] text-muted-foreground">{t.settings.maintenancePageDesc}</p>
           <Textarea
             value={maintenanceHtml}
-            onChange={(e) =>
-              setSettings((prev) => ({ ...prev, maintenance_page_html: e.target.value }))
-            }
+            disabled={saving}
+            onChange={(e) => update({ maintenance_page_html: e.target.value })}
             placeholder={t.settings.customPagePlaceholder}
             className="min-h-[120px] border-input bg-raised font-mono text-[11.5px] leading-relaxed"
           />
@@ -136,7 +126,8 @@ export function CustomPagesCard({ settings, setSettings, saveKey }: Props) {
               size="sm"
               variant="outline"
               className="h-7 text-[11px]"
-              onClick={() => handleSave("maintenance_page_html", maintenanceHtml)}
+              disabled={saving}
+              onClick={() => onSave("maintenance_page_html")}
             >
               {t.settings.customPageSave}
             </Button>
@@ -144,10 +135,10 @@ export function CustomPagesCard({ settings, setSettings, saveKey }: Props) {
           {preview === "maintenance" && (
             <div className="rounded border border-border bg-raised p-2">
               <iframe
-                srcDoc={maintenanceHtml || "<p style='color:#888'>Empty template</p>"}
+                srcDoc={maintenanceHtml}
                 sandbox=""
                 className="h-[300px] w-full rounded bg-white"
-                title="Maintenance page preview"
+                title={t.settings.maintenancePageTitle}
               />
             </div>
           )}

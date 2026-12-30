@@ -46,13 +46,14 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/next.config.ts ./next.config.ts
 COPY --from=builder /app/tsconfig.json ./tsconfig.json
-COPY --from=builder /app/crs-data ./crs-data
+COPY --from=builder --chown=neoaiwaf:neoaiwaf /app/crs-data ./crs-data
 COPY docker/entrypoint.sh /usr/local/bin/neoaiwaf-entrypoint.sh
 
 # 非 root 运行；setcap 授权 node 绑定 80/443 特权端口；/app/tls 存放自签名证书（可挂载卷持久化）
 RUN chmod +x /usr/local/bin/neoaiwaf-entrypoint.sh \
   && setcap 'cap_net_bind_service=+ep' "$(readlink -f "$(command -v node)")" \
-  && mkdir -p /app/tls && chown -R neoaiwaf:neoaiwaf /app/tls
+  && mkdir -p /app/tls /app/data/geoip \
+  && chown -R neoaiwaf:neoaiwaf /app/tls /app/data/geoip
 
 USER neoaiwaf
 EXPOSE 80 443 5000

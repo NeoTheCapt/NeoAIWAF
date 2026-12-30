@@ -3,7 +3,7 @@ import { getSupabaseClient } from "@/storage/database/supabase-client";
 export class LogFilterError extends Error {}
 
 const CSV_FIELDS = "created_at, action, client_ip, method, uri, matched_rule_id, matched_rule_name, category, severity, status_code, latency_ms, user_agent, request_id";
-const LIST_FIELDS = `id, app_id, matched_data, verdict, verdict_note, headers, request_body, geoip, ${CSV_FIELDS}` as const;
+const LIST_FIELDS = `id, app_id, matched_data, verdict, verdict_note, verdict_at, headers, request_body, geoip, ${CSV_FIELDS}` as const;
 
 function selectList() {
   return getSupabaseClient().from("waf_logs").select(LIST_FIELDS, { count: "exact" });

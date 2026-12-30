@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   ShieldCheck,
@@ -28,15 +28,18 @@ import {
   SeverityBadge,
   ActionBadge,
   CategoryLabel,
+  categoryLabel,
   StatusDot,
 } from "@/components/waf/badges";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatTime, formatNumber } from "@/lib/format";
-import { categoryLabel } from "@/components/waf/badges";
+import type { EngineMode } from "@/lib/waf/mode";
 import { useI18n } from "@/lib/i18n";
 
 interface StatsData {
+  engine_mode: EngineMode;
+  sample_size: number;
   totals: {
     apps: number;
     enabled_apps: number;
@@ -75,27 +78,48 @@ const CHART_TOOLTIP_STYLE = {
 export default function DashboardPage() {
   const [data, setData] = useState<StatsData | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { t } = useI18n();
-
-  const load = useCallback(async () => {
-    try {
-      const res = await fetch("/api/stats", { cache: "no-store" });
-      const json = (await res.json()) as { success: boolean; data?: StatsData; error?: string };
-      if (!json.success || !json.data) throw new Error(json.error ?? t.dashboard.loadFailed);
-      setData(json.data);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t.dashboard.loadFailed);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const { t, fmt } = useI18n();
 
   useEffect(() => {
-    load();
-    const timer = setInterval(load, 30000);
-    return () => clearInterval(timer);
-  }, [load]);
+    let controller: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    async function load() {
+      clearTimeout(timer);
+      controller?.abort();
+      if (document.hidden) return;
+      controller = new AbortController();
+      const { signal } = controller;
+      try {
+        const res = await fetch("/api/stats", { cache: "no-store", signal });
+        const json = (await res.json()) as { success: boolean; data?: StatsData; error?: string };
+        if (signal.aborted) return;
+        if (!res.ok || !json.success || !json.data) throw new Error(json.error ?? t.dashboard.loadFailed);
+        setData(json.data);
+        setError(null);
+      } catch (err) {
+        if (!signal.aborted) setError(err instanceof Error ? err.message : t.dashboard.loadFailed);
+      } finally {
+        if (!signal.aborted) timer = setTimeout(load, 30_000);
+      }
+    }
+    void load();
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      document.removeEventListener("visibilitychange", load);
+      controller?.abort();
+      clearTimeout(timer);
+    };
+  }, [t.dashboard.loadFailed]);
 
+  const mode = error ? undefined : data?.engine_mode;
+  const modeLabels = {
+    on: t.dashboard.engineRunning,
+    detection: t.dashboard.engineDetection,
+    off: t.dashboard.engineOff,
+  };
+  const sample = data?.sample_size
+    ? fmt(t.dashboard.attackSample, { count: formatNumber(data.sample_size) })
+    : null;
   const pieData = (data?.categories ?? []).map((c) => ({
     name: categoryLabel(c.category, t.category),
     value: c.count,
@@ -108,7 +132,10 @@ export default function DashboardPage() {
         description={t.dashboard.description}
       >
         <div className="flex items-center gap-2 rounded-md border border-border bg-card px-3 py-1.5">
-          <StatusDot on label={t.dashboard.engineRunning} />
+          <StatusDot
+            on={mode === "on" || mode === "detection"}
+            label={mode ? modeLabels[mode] : error ? t.dashboard.engineUnknown : t.common.loading}
+          />
         </div>
       </PageHeader>
 
@@ -227,6 +254,7 @@ export default function DashboardPage() {
             <CardTitle className="text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
               {t.dashboard.pieTitle}
             </CardTitle>
+            {sample && <p className="text-xs text-muted-foreground">{sample}</p>}
           </CardHeader>
           <CardContent className="h-64">
             {!data ? (
@@ -269,6 +297,7 @@ export default function DashboardPage() {
             <CardTitle className="text-[12px] font-medium uppercase tracking-widest text-muted-foreground">
               {t.dashboard.topIpTitle}
             </CardTitle>
+            {sample && <p className="text-xs text-muted-foreground">{sample}</p>}
           </CardHeader>
           <CardContent>
             {!data ? (

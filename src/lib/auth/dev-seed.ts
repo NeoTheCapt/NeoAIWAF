@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
+import { saveNewProfile } from "./new-profile";
 
 /**
  * 初始管理员与 DEV 测试账号种子。
@@ -20,9 +21,14 @@ async function findAuthUserByEmail(
   svc: ReturnType<typeof getSupabaseClient>,
   email: string
 ): Promise<{ id: string } | null> {
-  const { data } = await svc.auth.admin.listUsers({ page: 1, perPage: 200 });
-  const found = data?.users?.find((u) => u.email?.toLowerCase() === email.toLowerCase());
-  return found ? { id: found.id } : null;
+  const perPage = 200;
+  for (let page = 1; ; page++) {
+    const { data, error } = await svc.auth.admin.listUsers({ page, perPage });
+    if (error) throw new Error("查询现有账号失败，已取消初始化");
+    const found = data.users.find(user => user.email?.toLowerCase() === email.toLowerCase());
+    if (found) return { id: found.id };
+    if (data.users.length < perPage || !data.nextPage) return null;
+  }
 }
 
 async function ensureAccount(opts: {
@@ -35,10 +41,11 @@ async function ensureAccount(opts: {
   const existing = await findAuthUserByEmail(svc, opts.email);
   if (existing) {
     // 确保 profile 存在且角色正确
-    await svc.from("user_profiles").upsert(
+    const { error } = await svc.from("user_profiles").upsert(
       { user_id: existing.id, email: opts.email, full_name: opts.fullName, role: opts.role },
       { onConflict: "user_id", ignoreDuplicates: true }
     );
+    if (error) throw new Error("初始化用户档案失败");
     return { created: false };
   }
 
@@ -53,7 +60,7 @@ async function ensureAccount(opts: {
     console.error(`[auth-seed] 创建账号 ${opts.email} 失败: ${error?.message ?? "未知错误"}`);
     return { created: false };
   }
-  await svc.from("user_profiles").insert({
+  await saveNewProfile(svc, {
     user_id: data.user.id,
     email: opts.email,
     full_name: opts.fullName,
@@ -80,10 +87,11 @@ export async function ensureAuthSeed(): Promise<void> {
     }
 
     // 非 DEV：系统无任何用户时创建初始管理员（注册已关闭，这是进入系统的唯一入口）
-    const { count } = await svc
+    const { count, error } = await svc
       .from("user_profiles")
       .select("user_id", { count: "exact", head: true });
-    if ((count ?? 0) > 0) return;
+    if (error || count === null) throw new Error("用户档案计数失败，已取消初始化");
+    if (count > 0) return;
 
     const initial = await ensureAccount({
       email: "admin@neoaiwaf.local",

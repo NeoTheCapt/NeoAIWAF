@@ -8,15 +8,15 @@ export async function triggerGatewayReload(reason: string): Promise<void> {
   const gatewayPort = process.env.WAF_GATEWAY_PORT || "5100";
   const url = `http://127.0.0.1:${gatewayPort}/__waf/reload`;
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), RELOAD_TIMEOUT_MS);
     const token = process.env.WAF_INTERNAL_TOKEN;
-    await fetch(url, {
+    const response = await fetch(url, {
       method: "POST",
-      signal: controller.signal,
+      signal: AbortSignal.timeout(RELOAD_TIMEOUT_MS),
+      redirect: "error",
       headers: token ? { "x-waf-internal-token": token } : {},
     });
-    clearTimeout(timer);
+    await response.body?.cancel();
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
   } catch (err) {
     console.warn(
       `[waf-reload] 网关缓存刷新失败（${reason}），将在缓存 TTL 后自动生效: ${

@@ -1,61 +1,53 @@
-'use client';
+"use client";
 
-import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { loadSupabaseBrowserClient } from "./supabase-browser";
 
-interface SupabaseConfig {
-  url: string;
-  anonKey: string;
+interface SupabaseConfigState {
+  client: SupabaseClient | null;
+  failed: boolean;
+  retry: () => void;
 }
 
-interface SupabaseConfigContextType {
-  config: SupabaseConfig | null;
-  isLoading: boolean;
-  error: string | null;
-}
-
-const SupabaseConfigContext = createContext<SupabaseConfigContextType>({
-  config: null,
-  isLoading: true,
-  error: null,
+const SupabaseConfigContext = createContext<SupabaseConfigState>({
+  client: null,
+  failed: false,
+  retry: () => {},
 });
-
-export const SUPABASE_CONFIG_READY_EVENT = 'supabase-config-ready';
 
 export function useSupabaseConfig() {
   return useContext(SupabaseConfigContext);
 }
 
 export function SupabaseConfigProvider({ children }: { children: ReactNode }) {
-  const [config, setConfig] = useState<SupabaseConfig | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [client, setClient] = useState<SupabaseClient | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    fetch('/api/supabase-config')
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      })
-      .then((data) => {
-        if (data.url && data.anonKey) {
-          setConfig(data);
-          (window as unknown as { __SUPABASE_CONFIG__: SupabaseConfig }).__SUPABASE_CONFIG__ = data;
-          window.dispatchEvent(new CustomEvent(SUPABASE_CONFIG_READY_EVENT, { detail: data }));
-        } else {
-          throw new Error('Invalid config response');
-        }
-      })
-      .catch((err) => {
-        setError(err.message);
-        console.error('Failed to load Supabase config:', err);
-      })
-      .finally(() => {
-        setIsLoading(false);
-      });
-  }, []);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    let disposed = false;
+    void loadSupabaseBrowserClient(controller.signal)
+      .then(value => { if (!disposed) setClient(value); })
+      .catch(() => { if (!disposed) setFailed(true); })
+      .finally(() => clearTimeout(timer));
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [attempt]);
+
+  function retry() {
+    if (!failed) return;
+    setFailed(false);
+    setAttempt(n => n + 1);
+  }
 
   return (
-    <SupabaseConfigContext.Provider value={{ config, isLoading, error }}>
+    <SupabaseConfigContext.Provider value={{ client, failed, retry }}>
       {children}
     </SupabaseConfigContext.Provider>
   );

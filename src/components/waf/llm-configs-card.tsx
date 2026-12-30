@@ -263,7 +263,7 @@ export function LLMConfigsCard() {
         {loadFailed && (
           <div role="alert" className="flex items-center gap-2 text-sm">
             {t.llm.loadFailed}
-            <Button variant="outline" size="sm" onClick={load}>{t.llm.retry}</Button>
+            <Button variant="outline" size="sm" onClick={load}>{t.common.retry}</Button>
           </div>
         )}
         {!loadFailed && configs === null && <p className="text-[12px] text-muted-foreground">{t.common.loading}</p>}

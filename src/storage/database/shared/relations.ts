@@ -1,3 +1,3 @@
-import { relations } from "drizzle-orm/relations";
-import {  } from "./schema";
+// 当前未声明额外的 Drizzle 关系。
+export {};
 

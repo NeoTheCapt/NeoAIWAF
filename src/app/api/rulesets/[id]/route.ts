@@ -42,29 +42,41 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
     for (const key of allowed) {
       if (key in body) patch[key] = body[key];
     }
-    if (patch.status && !["active", "draft", "archived"].includes(patch.status as string)) {
+    if ("status" in patch && !["active", "draft", "archived"].includes(String(patch.status))) {
       return fail("状态仅支持 active / draft / archived");
     }
+    if ("is_default" in patch && typeof patch.is_default !== "boolean") return fail("默认标记必须为布尔值");
     if (Object.keys(patch).length === 0) return fail("没有可更新的字段");
     patch.updated_at = new Date().toISOString();
 
     const client = getSupabaseClient();
-    if (patch.is_default === true) {
-      const { error: unsetError } = await client
-        .from("rule_sets")
-        .update({ is_default: false })
-        .neq("id", id);
-      if (unsetError) throw new Error(`重置默认规则集失败: ${unsetError.message}`);
+    const { data: current, error: readError } = await client.from("rule_sets")
+      .select("status, is_default, updated_at").eq("id", id).maybeSingle();
+    if (readError) throw new Error(`读取规则集失败: ${readError.message}`);
+    if (!current) return fail("规则集不存在", 404);
+    if (current.is_default && patch.is_default === false) return fail("请先切换到其他默认规则集");
+    if ((patch.is_default ?? current.is_default) && (patch.status ?? current.status) !== "active") {
+      return fail("默认规则集必须保持激活状态");
     }
 
     const { data, error } = await client
       .from("rule_sets")
       .update(patch)
       .eq("id", id)
+      .eq("updated_at", current.updated_at)
+      .eq("is_default", current.is_default)
       .select()
       .maybeSingle();
     if (error) throw new Error(`更新规则集失败: ${error.message}`);
-    if (!data) return fail("规则集不存在", 404);
+    if (!data) return fail("规则集已变更，请刷新后重试", 409);
+    if (patch.is_default === true) {
+      const { error: unsetError } = await client.from("rule_sets")
+        .update({ is_default: false })
+        .eq("is_default", true)
+        .neq("id", id)
+        .lte("updated_at", data.updated_at);
+      if (unsetError) return fail("新默认规则集已保存，旧默认项未能取消，请刷新后重试", 500);
+    }
     invalidateRuleCache(id);
     void triggerGatewayReload("规则集更新");
     return ok(data);

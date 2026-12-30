@@ -10,6 +10,7 @@ import type {
 } from "./types";
 import { applyTransformations, executeOperator } from "./operators";
 import { inferCategory } from "./parser";
+import { compileRulePattern } from "./regex";
 
 /** 展开 %{tx.xxx} / %{TX.xxx} 宏引用（大小写不敏感）；未定义的引用展开为空串 */
 export function expandMacros(input: string, tx: Record<string, string>): string {
@@ -32,7 +33,8 @@ function resolveVariable(
   switch (collection) {
     case "ARGS": {
       if (key) {
-        return (ctx.args[key] ?? []).map((v) => ({ label: `ARGS:${key}`, value: v }));
+        if (!Object.hasOwn(ctx.args, key)) return [];
+        return ctx.args[key].map((v) => ({ label: `ARGS:${key}`, value: v }));
       }
       return Object.entries(ctx.args).flatMap(([k, values]) =>
         values.map((v) => ({ label: `ARGS:${k}`, value: v }))
@@ -58,7 +60,7 @@ function resolveVariable(
       return ctx.bodyText ? [{ label: "REQUEST_BODY", value: ctx.bodyText }] : [];
     case "REQUEST_HEADERS": {
       if (key) {
-        const v = ctx.headers[key.toLowerCase()];
+        const v = Object.hasOwn(ctx.headers, key.toLowerCase()) ? ctx.headers[key.toLowerCase()] : undefined;
         return v !== undefined ? [{ label: `REQUEST_HEADERS:${key}`, value: v }] : [];
       }
       return Object.entries(ctx.headers).map(([k, v]) => ({
@@ -70,7 +72,7 @@ function resolveVariable(
       return Object.keys(ctx.headers).map((k) => ({ label: "REQUEST_HEADERS_NAMES", value: k }));
     case "REQUEST_COOKIES": {
       if (key) {
-        const v = ctx.cookies[key];
+        const v = Object.hasOwn(ctx.cookies, key) ? ctx.cookies[key] : undefined;
         return v !== undefined ? [{ label: `REQUEST_COOKIES:${key}`, value: v }] : [];
       }
       return Object.entries(ctx.cookies).map(([k, v]) => ({
@@ -96,7 +98,7 @@ function resolveVariable(
 }
 
 /** 单条规则对上下文求值（SecAction 恒匹配；capture 写回 TX:0-9） */
-function evaluateRule(rule: ParsedRule, ctx: WafRequestContext): RuleMatch | null {
+function evaluateRule(rule: ParsedRule, ctx: WafRequestContext, compiled?: RegExp): RuleMatch | null {
   if (rule.isSecAction) {
     return {
       ruleId: rule.ruleId,
@@ -110,12 +112,14 @@ function evaluateRule(rule: ParsedRule, ctx: WafRequestContext): RuleMatch | nul
       operator: "@unconditionalMatch",
     };
   }
+  const opArg = compiled ? rule.operatorArg : expandMacros(rule.operatorArg, ctx.tx);
+  const pattern = rule.operator === "@rx" ? compiled ?? compileRulePattern(opArg) : undefined;
+  if (pattern === null) return null;
   for (const variable of rule.variables) {
     const targets = resolveVariable(variable, ctx);
     for (const target of targets) {
       const transformed = applyTransformations(target.value, rule.transformations);
-      const opArg = expandMacros(rule.operatorArg, ctx.tx);
-      const result = executeOperator(rule.operator, opArg, transformed);
+      const result = executeOperator(rule.operator, opArg, transformed, pattern);
       const matched = rule.negated ? !result.matched : result.matched;
       if (matched) {
         if (rule.capture) {
@@ -158,6 +162,37 @@ function executeSetvars(rules: ParsedRule[], ctx: WafRequestContext): void {
   }
 }
 
+/** 规则集加载时生成一次，阶段内稳定保留数据库的收录顺序。 */
+export function prepareEvaluation(ruleChains: ParsedRule[][]) {
+  const patterns = new Map<ParsedRule, RegExp>();
+  const errors: string[] = [];
+  const valid = ruleChains.filter(chain => {
+    for (const rule of chain) {
+      if (rule.operator !== "@rx" || rule.marker || rule.isSecAction || /%\{tx\./i.test(rule.operatorArg)) continue;
+      const pattern = compileRulePattern(rule.operatorArg);
+      if (!pattern) {
+        errors.push("规则 " + chain[0].ruleId + " 的正则表达式无法编译");
+        return false;
+      }
+      patterns.set(rule, pattern);
+    }
+    return true;
+  });
+  const sorted: ParsedRule[][] = [];
+  const markerIndex = new Map<string, number>();
+  // 同一 SecMarker 适用于各阶段。在原收录位置为每个阶段分别记录跳转目标，
+  // 否则阶段一的 skipAfter 会跳到阶段二，漏掉后续的请求头规则。
+  const phases = [...new Set(valid.map(chain => chain[0].phase))].sort((a, b) => a - b);
+  for (const phase of phases) {
+    for (const chain of valid) {
+      const [head] = chain;
+      if (head.marker) markerIndex.set(`${phase}:${head.marker}`, sorted.length);
+      else if (head.phase === phase) sorted.push(chain);
+    }
+  }
+  return { sorted, markerIndex, patterns, errors };
+}
+
 /**
  * 评估规则链（ModSecurity 兼容）：
  * - phase 分轮执行（1→2），phase 内按收录顺序
@@ -166,14 +201,17 @@ function executeSetvars(rules: ParsedRule[], ctx: WafRequestContext): void {
  */
 export function evaluateRequest(
   ctx: WafRequestContext,
-  ruleChains: ParsedRule[][],
-  defaultAction: "pass" | "deny" = "deny"
+  rules: ParsedRule[][] | ReturnType<typeof prepareEvaluation>,
+  defaultAction: "pass" | "deny" = "deny",
+  scoring?: { paranoiaLevel: number; anomalyThreshold: number },
 ): EvaluationResult {
-  const sorted = [...ruleChains].sort((a, b) => a[0].phase - b[0].phase);
-  const markerIndex = new Map<string, number>();
-  sorted.forEach((chain, idx) => {
-    if (chain[0].marker) markerIndex.set(chain[0].marker, idx);
-  });
+  const { sorted, markerIndex, patterns } = Array.isArray(rules) ? prepareEvaluation(rules) : rules;
+  // CRS 901 仅在变量不存在时设置默认值。按请求注入，避免配置变更污染已编译规则。
+  if (scoring) {
+    ctx.tx["tx.blocking_paranoia_level"] = String(scoring.paranoiaLevel);
+    ctx.tx["tx.detection_paranoia_level"] = String(scoring.paranoiaLevel);
+    ctx.tx["tx.inbound_anomaly_score_threshold"] = String(scoring.anomalyThreshold);
+  }
 
   const matches: RuleMatch[] = [];
   let blocked = false;
@@ -182,27 +220,24 @@ export function evaluateRequest(
   for (let i = 0; i < sorted.length; i++) {
     const chain = sorted[i];
     const head = chain[0];
-    if (head.marker) continue; // SecMarker 锚点不产生检测
 
     let chainMatched = true;
     let firstMatch: RuleMatch | null = null;
-    const matchedRules: ParsedRule[] = [];
     for (const rule of chain) {
-      const match = evaluateRule(rule, ctx);
+      const match = evaluateRule(rule, ctx, patterns.get(rule));
       if (!match) {
         chainMatched = false;
         break;
       }
-      matchedRules.push(rule);
       if (!firstMatch) firstMatch = match;
     }
     if (!chainMatched || !firstMatch) continue;
 
-    executeSetvars(matchedRules, ctx);
+    executeSetvars(chain, ctx);
 
     if (head.skipAfter) {
-      const target = markerIndex.get(head.skipAfter);
-      if (target !== undefined && target > i) i = target; // 跳转至 marker（循环自增越过）
+      const next = markerIndex.get(`${head.phase}:${head.skipAfter}`);
+      if (next !== undefined && next > i) i = next - 1;
     }
 
     if (head.log) {
@@ -224,7 +259,7 @@ export function buildArgs(
   contentType: string,
   bodyText: string
 ): Record<string, string[]> {
-  const args: Record<string, string[]> = {};
+  const args: Record<string, string[]> = Object.create(null);
   const addPair = (k: string, v: string) => {
     if (!k) return;
     if (!args[k]) args[k] = [];
@@ -236,10 +271,11 @@ export function buildArgs(
     params.forEach((value, key) => addPair(key, value));
   }
 
-  if (bodyText && contentType.includes("application/x-www-form-urlencoded")) {
+  const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
+  if (bodyText && mediaType === "application/x-www-form-urlencoded") {
     const params = new URLSearchParams(bodyText);
     params.forEach((value, key) => addPair(key, value));
-  } else if (bodyText && contentType.includes("application/json")) {
+  } else if (bodyText && (mediaType === "application/json" || mediaType.endsWith("+json"))) {
     try {
       const flatten = (obj: unknown, prefix: string) => {
         if (obj === null || obj === undefined) return;

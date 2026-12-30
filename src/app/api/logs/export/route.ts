@@ -1,5 +1,6 @@
 // 日志导出：CSV（最多 5000 行）
 
+import { readPages } from "@/storage/database/pages";
 import { NextRequest } from "next/server";
 import { buildLogQuery, LogFilterError } from "../query";
 import { fail } from "@/lib/api";
@@ -24,9 +25,10 @@ export async function GET(request: NextRequest) {
   const guard = await requireAdmin(request);
   if (isGuardFail(guard)) return guard.response;
   try {
-    const sp = request.nextUrl.searchParams;
-    const { data, error } = await buildLogQuery(sp, "csv").limit(5000);
-    if (error) throw new Error(`导出日志失败: ${error.message}`);
+    const sp = new URLSearchParams(request.nextUrl.searchParams);
+    if (!sp.get("to")) sp.set("to", new Date().toISOString());
+    const data = await readPages("导出日志", (from, to) =>
+      buildLogQuery(sp, "csv").range(from, to), 5000);
 
     const headers = [
       "时间",
@@ -44,7 +46,7 @@ export async function GET(request: NextRequest) {
       "请求ID",
     ];
     const lines = [headers.join(",")];
-    for (const row of data ?? []) {
+    for (const row of data) {
       lines.push(
         [
           row.created_at,

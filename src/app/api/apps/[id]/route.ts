@@ -4,14 +4,8 @@ import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
 import { triggerGatewayReload } from "@/lib/waf/reload";
-import { serializeApp, validateGatewayConfig } from "../serialize";
-import {
-  normalizeBasicAuth,
-  normalizeHeaderOps as normalizeHeaderOpsInput,
-  normalizeIpAcl,
-  normalizeLogConfig,
-  normalizeMaintenance,
-} from "../access-config";
+import { serializeApp, validateGatewayConfig, validateAppTls } from "../serialize";
+import { accessPatch, normalizeBasicAuth } from "../access-config";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -45,7 +39,8 @@ export async function GET(_request: NextRequest, ctx: Ctx) {
 export async function PATCH(request: NextRequest, ctx: Ctx) {
   try {
     const { id } = await ctx.params;
-    const body = (await request.json()) as Record<string, unknown>;
+    const body = (await request.json().catch(() => null)) as Record<string, unknown>;
+    if (!body || typeof body !== "object" || Array.isArray(body)) return fail("应用参数格式错误");
     const allowed = [
       "name",
       "domain",
@@ -69,55 +64,32 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
     for (const key of allowed) {
       if (key in body) patch[key] = body[key];
     }
-    if (patch.mode && !["protection", "detection"].includes(patch.mode as string)) {
-      return fail("模式仅支持 protection / detection");
-    }
-    if (patch.domain && !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{2,5})?$/.test(patch.domain as string)) {
-      return fail("业务域名格式不合法（示例：shop.example.com）");
-    }
-    if (typeof patch.domain === "string") {
-      patch.domain = patch.domain.trim().toLowerCase() || null;
-    }
     const configError = validateGatewayConfig(patch);
     if (configError) return fail(configError);
-    // 访问控制/日志配置归一化（独立字段，不随 allowed 透传）
-    delete patch.log_config;
-    delete patch.ip_acl;
-    delete patch.maintenance;
-    delete patch.header_ops;
-    delete patch.basic_auth;
-    if (body.log_config !== undefined) {
-      const normalized = normalizeLogConfig(body.log_config);
-      if (typeof normalized === "string") return fail(normalized);
-      patch.log_config = normalized;
+    const access = accessPatch(body);
+    if (typeof access === "string") return fail(access);
+    Object.assign(patch, access);
+
+    // 借用既有认证配置时，保存前检查版本，避免并发编辑时恢复已更换的配置。
+    const client = getSupabaseClient();
+    const checkTls = patch.tls_enabled === true || "tls_cert" in patch || "tls_key" in patch;
+    let version: string | undefined;
+    if (body.basic_auth !== undefined || checkTls) {
+      const { data: current, error } = await client.from("protected_apps")
+        .select("basic_auth, tls_enabled, tls_cert, tls_key, updated_at").eq("id", id).maybeSingle();
+      if (error) return fail("读取应用配置失败", 500);
+      if (!current) return fail("应用不存在", 404);
+      version = current.updated_at;
+      if (checkTls) {
+        const tlsError = validateAppTls(patch, current);
+        if (tlsError) return fail(tlsError);
+      }
+      if (body.basic_auth !== undefined) {
+        const normalized = await normalizeBasicAuth(body.basic_auth, current.basic_auth);
+        if (typeof normalized === "string") return fail(normalized);
+        patch.basic_auth = normalized;
+      }
     }
-    if (body.ip_acl !== undefined) {
-      const normalized = normalizeIpAcl(body.ip_acl);
-      if (typeof normalized === "string") return fail(normalized);
-      patch.ip_acl = normalized;
-    }
-    if (body.maintenance !== undefined) {
-      patch.maintenance = normalizeMaintenance(body.maintenance);
-    }
-    if (body.header_ops !== undefined) {
-      const normalized = normalizeHeaderOpsInput(body.header_ops);
-      if (typeof normalized === "string") return fail(normalized);
-      patch.header_ops = normalized;
-    }
-    if (body.basic_auth !== undefined) {
-      // 需要当前值以保留未改密码用户的哈希
-      const { data: currentRow } = await getSupabaseClient()
-        .from("protected_apps")
-        .select("basic_auth")
-        .eq("id", id)
-        .maybeSingle();
-      const normalized = await normalizeBasicAuth(body.basic_auth, currentRow?.basic_auth);
-      if (typeof normalized === "string") return fail(normalized);
-      patch.basic_auth = normalized;
-    }
-    // 证书/私钥留空表示保持不变
-    if (typeof patch.tls_key === "string" && patch.tls_key.trim() === "") delete patch.tls_key;
-    if (typeof patch.tls_cert === "string" && patch.tls_cert.trim() === "") delete patch.tls_cert;
     // 关闭 HTTPS 时清空证书
     if (patch.tls_enabled === false) {
       patch.tls_cert = null;
@@ -126,14 +98,11 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
     if (Object.keys(patch).length === 0) return fail("没有可更新的字段");
     patch.updated_at = new Date().toISOString();
 
-    const client = getSupabaseClient();
-    const { data, error } = await client
-      .from("protected_apps")
-      .update(patch)
-      .eq("id", id)
-      .select()
-      .maybeSingle();
-    if (error) throw new Error(`更新应用失败: ${error.message}`);
+    const update = client.from("protected_apps").update(patch).eq("id", id);
+    if (version) update.eq("updated_at", version);
+    const { data, error } = await update.select().maybeSingle();
+    if (error) return fail("更新应用失败", 500);
+    if (!data && version) return fail("应用已变更或删除，请刷新后重试", 409);
     if (!data) return fail("应用不存在", 404);
     void triggerGatewayReload("应用更新");
     return ok(serializeApp(data as unknown as Record<string, unknown>));

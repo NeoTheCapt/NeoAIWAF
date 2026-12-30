@@ -18,6 +18,7 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
   }
 
   const body = (await request.json().catch(() => ({}))) as { role?: string; status?: string };
+  if (!body || typeof body !== "object" || Array.isArray(body)) return fail("用户信息格式错误");
   const updates: Record<string, unknown> = {};
   if (body.role !== undefined) {
     if (!ROLES.has(body.role)) return fail("无效的角色，允许: admin, analyst");
@@ -30,11 +31,12 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
   if (Object.keys(updates).length === 0) return fail("没有可更新的字段");
 
   const client = getSupabaseClient();
-  const { data: target } = await client
+  const { data: target, error: lookupError } = await client
     .from("user_profiles")
     .select("user_id,email,role,status")
     .eq("user_id", id)
     .maybeSingle();
+  if (lookupError) return fail("查询用户失败", 500);
   if (!target) return fail("用户不存在", 404);
 
   updates.updated_at = new Date().toISOString();
@@ -42,10 +44,13 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
     .from("user_profiles")
     .update(updates)
     .eq("user_id", id)
+    .eq("status", target.status)
+    .eq("role", target.role)
     .select("user_id,email,full_name,role,status,last_login_at,created_at")
-    .single();
+    .maybeSingle();
 
-  if (error) return fail(error.message, 500);
+  if (error) return fail("更新用户失败", 500);
+  if (!updated) return fail("用户信息已变化，请刷新后重试", 409);
 
   // 使身份缓存整体失效，角色/禁用立即生效
   invalidateAuthCache();

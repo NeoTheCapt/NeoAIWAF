@@ -39,9 +39,7 @@ location / {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-WAF-Request-Id $waf_request_id;
-    proxy_set_header Connection "";
-
-    # WebSocket 支持
+    # 普通请求不传 Connection，仅在协议升级时发送 upgrade。
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $connection_upgrade;
 

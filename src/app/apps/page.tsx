@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ExternalLink, Globe, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { PageHeader } from "@/components/waf/page-header";
@@ -39,6 +39,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatTime } from "@/lib/format";
+import { useAuth } from "@/lib/auth/client";
 import { useI18n } from "@/lib/i18n";
 import {
   EMPTY_ACCESS_FORM,
@@ -127,32 +128,64 @@ export default function AppsPage() {
   const [editing, setEditing] = useState<App | null>(null);
   const [form, setForm] = useState(EMPTY_FORM);
   const [accessForm, setAccessForm] = useState<AccessFormState>({ ...EMPTY_ACCESS_FORM });
+  const { profile } = useAuth();
+  const canEditRoutes = !!profile && profile.role === "admin";
+  const [routesState, setRoutesState] = useState<"loading" | "ready" | "failed">("ready");
+  const [retryRoutes, setRetryRoutes] = useState(0);
+  const [routesChanged, setRoutesChanged] = useState(false);
+  const [createdId, setCreatedId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState<App | null>(null);
   const { t, fmt } = useI18n();
 
+  const [loadFailed, setLoadFailed] = useState(false);
+  const currentLoad = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
-    const [appsRes, setsRes, infoRes] = await Promise.all([
-      fetch("/api/apps", { cache: "no-store" }),
-      fetch("/api/rulesets", { cache: "no-store" }),
-      fetch("/api/system/info", { cache: "no-store" }),
-    ]);
-    const appsJson = (await appsRes.json()) as ApiJson<{ items: App[] }>;
-    const setsJson = (await setsRes.json()) as ApiJson<{ items: RuleSet[] }>;
-    const infoJson = (await infoRes.json()) as ApiJson<SystemInfo>;
-    if (appsJson.success && appsJson.data) setApps(appsJson.data.items);
-    else toast.error(appsJson.error ?? t.apps.loadFailed);
-    if (setsJson.success && setsJson.data) setRuleSets(setsJson.data.items);
-    if (infoJson.success && infoJson.data) setSysInfo(infoJson.data);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    currentLoad.current?.abort();
+    const controller = new AbortController();
+    currentLoad.current = controller;
+    const { signal } = controller;
+    setLoadFailed(false);
+    try {
+      const res = await fetch("/api/apps", { cache: "no-store", signal });
+      const json = (await res.json()) as ApiJson<{ items: App[] }>;
+      if (signal.aborted) return;
+      if (!json.success || !json.data) throw new Error(json.error ?? t.apps.loadFailed);
+      setApps(json.data.items);
+    } catch {
+      if (!signal.aborted) setLoadFailed(true);
+    }
+  }, [t.apps.loadFailed]);
 
   useEffect(() => {
-    load();
+    void load();
+    return () => currentLoad.current?.abort();
   }, [load]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function loadOptions<T>(url: string, update: (value: T) => void) {
+      try {
+        const res = await fetch(url, { cache: "no-store", signal });
+        const json = (await res.json()) as ApiJson<T>;
+        if (signal.aborted) return;
+        if (json.success && json.data) update(json.data);
+        else toast.error(json.error ?? t.apps.loadFailed);
+      } catch {
+        if (!signal.aborted) toast.error(t.apps.loadFailed);
+      }
+    }
+    void loadOptions<{ items: RuleSet[] }>("/api/rulesets", data => setRuleSets(data.items));
+    void loadOptions<SystemInfo>("/api/system/info", setSysInfo);
+    return () => controller.abort();
+  }, [t.apps.loadFailed]);
 
   function openCreate() {
     setEditing(null);
+    setCreatedId(null);
+    setRoutesState("ready");
+    setRoutesChanged(false);
     setForm(EMPTY_FORM);
     setAccessForm({ ...EMPTY_ACCESS_FORM });
     setDialogOpen(true);
@@ -160,6 +193,9 @@ export default function AppsPage() {
 
   function openEdit(app: App) {
     setEditing(app);
+    setCreatedId(null);
+    setRoutesState("loading");
+    setRoutesChanged(false);
     setForm({
       name: app.name,
       slug: app.slug,
@@ -180,27 +216,34 @@ export default function AppsPage() {
       tls_key: "",
     });
     // 访问控制配置回填（Basic Auth 用户仅回显用户名，密码留空表示不变）
-    setAccessForm(accessFormFromApp(app as unknown as Record<string, unknown>));
+    setAccessForm(accessFormFromApp(app));
     setDialogOpen(true);
-    // 路由规则独立加载（GET /api/apps/[id]/routes，data.items 为数组）
-    void fetch(`/api/apps/${app.id}/routes`, { cache: "no-store" })
-      .then((r) => r.json())
-      .then((json: ApiJson<{ items: Array<{ path_prefix: string; upstream_url: string; rewrite_prefix: string | null; priority: number; enabled: boolean }> }>) => {
-        if (json.success && Array.isArray(json.data?.items)) {
-          setAccessForm((prev) => ({
-            ...prev,
-            routes: json.data!.items.map((r) => ({
-              path_prefix: r.path_prefix,
-              upstream_url: r.upstream_url,
-              rewrite_prefix: r.rewrite_prefix ?? "",
-              priority: r.priority,
-              enabled: r.enabled,
-            })),
-          }));
-        }
-      })
-      .catch(() => undefined);
   }
+
+  useEffect(() => {
+    if (!dialogOpen || !editing || !canEditRoutes) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function loadRoutes(id: string) {
+      setRoutesState("loading");
+      try {
+        const res = await fetch(`/api/apps/${id}/routes`, { cache: "no-store", signal });
+        const json = (await res.json()) as ApiJson<{ items: AccessFormState["routes"] }>;
+        if (signal.aborted) return;
+        if (!res.ok || !json.success || !Array.isArray(json.data?.items)) {
+          setRoutesState("failed");
+          return;
+        }
+        const { routes } = accessFormFromApp({ routes: json.data.items });
+        setAccessForm(prev => ({ ...prev, routes }));
+        setRoutesState("ready");
+      } catch {
+        if (!signal.aborted) setRoutesState("failed");
+      }
+    }
+    void loadRoutes(editing.id);
+    return () => controller.abort();
+  }, [dialogOpen, editing, canEditRoutes, retryRoutes]);
 
   async function save() {
     if (!form.name.trim() || !form.slug.trim() || !form.upstream_url.trim()) {
@@ -208,9 +251,10 @@ export default function AppsPage() {
       return;
     }
     setSaving(true);
+    let appSaved = false;
     try {
-      const accessPayload = accessFormToPayload(accessForm);
-      const { routes: routesPayload, ...accessBody } = accessPayload;
+      const existingId = editing?.id ?? createdId;
+      const accessBody = accessFormToPayload(accessForm);
       const payload = {
         name: form.name,
         slug: form.slug,
@@ -227,67 +271,83 @@ export default function AppsPage() {
         upstream_timeout_sec: form.upstream_timeout_sec,
         max_body_kb: form.max_body_kb,
         tls_enabled: form.tls_enabled,
-        tls_cert: form.tls_cert.trim() ? form.tls_cert.trim() + "\n" : null,
+        tls_cert: form.tls_cert.trim() || undefined,
         tls_key: form.tls_key,
         ...accessBody,
       };
-      const res = await fetch(editing ? `/api/apps/${editing.id}` : "/api/apps", {
-        method: editing ? "PATCH" : "POST",
+      const res = await fetch(existingId ? `/api/apps/${existingId}` : "/api/apps", {
+        method: existingId ? "PATCH" : "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
       const json = (await res.json()) as ApiJson<{ id?: string }>;
       if (!json.success) throw new Error(json.error ?? t.apps.saveFailed);
       // 保存路由规则（全量替换语义）
-      const appId = editing?.id ?? json.data?.id;
-      if (appId) {
+      const appId = existingId ?? json.data?.id;
+      if (!appId) throw new Error(t.apps.saveFailed);
+      appSaved = true;
+      if (!existingId) setCreatedId(appId);
+      if (canEditRoutes && routesChanged && routesState === "ready") {
         const routesRes = await fetch(`/api/apps/${appId}/routes`, {
           method: "PUT",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ items: routesPayload }),
+          body: JSON.stringify({ items: accessForm.routes }),
         });
         const routesJson = (await routesRes.json()) as ApiJson<unknown>;
-        if (!routesJson.success) throw new Error(routesJson.error ?? t.apps.saveFailed);
+        if (!routesRes.ok || !routesJson.success) throw new Error(routesJson.error ?? t.apps.saveFailed);
       }
       toast.success(editing ? t.apps.updated : t.apps.created);
       setDialogOpen(false);
       load();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t.apps.saveFailed);
+      if (appSaved) {
+        void load();
+        toast.error(t.apps.routesSaveFailed, { description: err instanceof Error ? err.message : undefined });
+      } else {
+        toast.error(err instanceof Error ? err.message : t.apps.saveFailed);
+      }
     } finally {
       setSaving(false);
     }
   }
 
   async function toggleEnabled(app: App) {
-    const res = await fetch(`/api/apps/${app.id}`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ enabled: !app.enabled }),
-    });
-    const json = (await res.json()) as ApiJson<unknown>;
-    if (json.success) {
-      toast.success(
-        app.enabled
-          ? fmt(t.apps.disabledToast, { name: app.name })
-          : fmt(t.apps.enabledToast, { name: app.name })
-      );
-      load();
-    } else {
-      toast.error(json.error ?? t.apps.opFailed);
+    try {
+      const res = await fetch(`/api/apps/${app.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: !app.enabled }),
+      });
+      const json = (await res.json()) as ApiJson<unknown>;
+      if (json.success) {
+        toast.success(
+          app.enabled
+            ? fmt(t.apps.disabledToast, { name: app.name })
+            : fmt(t.apps.enabledToast, { name: app.name })
+        );
+        load();
+      } else {
+        toast.error(json.error ?? t.apps.opFailed);
+      }
+    } catch {
+      toast.error(t.apps.opFailed);
     }
   }
 
   async function remove() {
     if (!deleting) return;
-    const res = await fetch(`/api/apps/${deleting.id}`, { method: "DELETE" });
-    const json = (await res.json()) as ApiJson<unknown>;
-    if (json.success) {
-      toast.success(t.apps.deleted);
-      setDeleting(null);
-      load();
-    } else {
-      toast.error(json.error ?? t.apps.deleteFailed);
+    try {
+      const res = await fetch(`/api/apps/${deleting.id}`, { method: "DELETE" });
+      const json = (await res.json()) as ApiJson<unknown>;
+      if (json.success) {
+        toast.success(t.apps.deleted);
+        setDeleting(null);
+        load();
+      } else {
+        toast.error(json.error ?? t.apps.deleteFailed);
+      }
+    } catch {
+      toast.error(t.apps.deleteFailed);
     }
   }
 
@@ -334,7 +394,12 @@ export default function AppsPage() {
 
       <Card className="border-border bg-card">
         <CardContent className="px-0 py-0">
-          {!apps ? (
+          {loadFailed ? (
+            <div className="flex items-center justify-center gap-3 p-6">
+              {t.apps.loadFailed}
+              <Button variant="outline" onClick={load}>{t.common.retry}</Button>
+            </div>
+          ) : !apps ? (
             <div className="p-6">
               <Skeleton className="h-40 w-full bg-muted/40" />
             </div>
@@ -459,7 +524,7 @@ export default function AppsPage() {
       </Card>
 
       {/* 创建/编辑弹窗 */}
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+      <Dialog open={dialogOpen} onOpenChange={(open) => { if (!saving) setDialogOpen(open); }}>
         <DialogContent className="max-h-[92vh] overflow-y-auto border-border bg-card sm:max-w-[680px]">
           <DialogHeader>
             <DialogTitle className="text-[15px]">
@@ -467,9 +532,9 @@ export default function AppsPage() {
             </DialogTitle>
           </DialogHeader>
           <Tabs defaultValue="basic" className="py-1">
-            <TabsList className="grid w-full grid-cols-5 bg-raised">
+            <TabsList className={`grid w-full bg-raised ${canEditRoutes ? "grid-cols-5" : "grid-cols-4"}`}>
               <TabsTrigger value="basic" className="text-[12px]">{t.apps.tabBasic}</TabsTrigger>
-              <TabsTrigger value="routes" className="text-[12px]">{t.apps.tabRoutes}</TabsTrigger>
+              {canEditRoutes && <TabsTrigger value="routes" className="text-[12px]">{t.apps.tabRoutes}</TabsTrigger>}
               <TabsTrigger value="access" className="text-[12px]">{t.apps.tabAccess}</TabsTrigger>
               <TabsTrigger value="headers" className="text-[12px]">{t.apps.tabHeaders}</TabsTrigger>
               <TabsTrigger value="logging" className="text-[12px]">{t.apps.tabLog}</TabsTrigger>
@@ -490,6 +555,7 @@ export default function AppsPage() {
                   {t.apps.fieldSlug}
                 </Label>
                 <Input
+                  disabled={!!editing || !!createdId}
                   value={form.slug}
                   onChange={(e) => setForm({ ...form, slug: e.target.value })}
                   placeholder="my-app"
@@ -729,7 +795,17 @@ export default function AppsPage() {
             </div>
             </TabsContent>
             <TabsContent value="routes" className="mt-4">
-              <AccessRoutesTab state={accessForm} onChange={setAccessForm} t={t} />
+              {routesState === "ready" ? (
+                <AccessRoutesTab state={accessForm} onChange={(next) => {
+                  setAccessForm(next);
+                  setRoutesChanged(true);
+                }} t={t} />
+              ) : routesState === "loading" ? <Skeleton className="h-20" /> : (
+                <div role="alert" className="flex items-center gap-2">
+                  {t.apps.routesLoadFailed}
+                  <Button variant="outline" onClick={() => setRetryRoutes(n => n + 1)}>{t.common.retry}</Button>
+                </div>
+              )}
             </TabsContent>
             <TabsContent value="access" className="mt-4">
               <AccessControlTab state={accessForm} onChange={setAccessForm} t={t} />
@@ -742,7 +818,7 @@ export default function AppsPage() {
             </TabsContent>
           </Tabs>
           <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setDialogOpen(false)}>
+            <Button variant="ghost" size="sm" disabled={saving} onClick={() => setDialogOpen(false)}>
               {t.common.cancel}
             </Button>
             <Button

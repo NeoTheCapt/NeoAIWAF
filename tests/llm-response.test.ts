@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readModelStream, readModelText } from "../src/lib/llm/response";
-import { validateModelOptions } from "../src/app/api/llm-configs/config";
+import { serializeConfig, validateModelOptions } from "../src/app/api/llm-configs/config";
 
 test("模型配置拒绝非法供应商、错误的额外参数和无效上限", () => {
   assert.equal(validateModelOptions({ provider: "anthropic", extra_params: {}, max_tokens: 256 }), null);
@@ -9,6 +9,20 @@ test("模型配置拒绝非法供应商、错误的额外参数和无效上限",
   assert.ok(validateModelOptions({ provider: "unknown" }));
   assert.ok(validateModelOptions({ extra_params: [] }));
   for (const max_tokens of [0, -1, 0.5, "20"]) assert.ok(validateModelOptions({ max_tokens }));
+  for (const extra_params of [{ max_tokens: 0 }, { max_completion_tokens: -1 }, { temperature: false }]) {
+    assert.ok(validateModelOptions({ extra_params }));
+  }
+  for (const base_url of ["", "https://example.invalid:66000", "http://example.invalid/path?x=1"]) {
+    assert.ok(validateModelOptions({ base_url }));
+  }
+  assert.ok(validateModelOptions({ is_default: "false" }));
+  assert.ok(validateModelOptions({ enabled: 0 }));
+  assert.equal(validateModelOptions({ base_url: "https://example.invalid/v1", temperature: 0 }), null);
+});
+
+test("模型列表仅输出必要字段，扩展参数和未知数据库字段不返回浏览器", () => {
+  const response = serializeConfig({ id: "1", name: "配置", extra_params: { top_p: 1 }, extra_column: "未展示" });
+  assert.deepEqual(response, { id: "1", name: "配置", api_key_masked: null, has_api_key: false });
 });
 
 test("普通调用识别错误、空文本及输出耗尽", () => {
@@ -44,5 +58,37 @@ test("两种协议均上报流中途错误和空流，末行无需换行", async
     assert.equal((await stream.next()).value, "开始");
     await assert.rejects(stream.next(), /中断/);
     await assert.rejects(readModelStream(new Response("data: [DONE]"), protocol).next(), /有效文本/);
+  }
+});
+
+test("兼容接口返回完整 JSON 时直接使用已有内容，不需要再次生成", async () => {
+  const response = Response.json({ choices: [{ message: { content: "完整回复" } }] });
+  const result = readModelStream(response, "openai");
+  assert.equal((await result.next()).value, "完整回复");
+  assert.equal((await result.next()).done, true);
+  const error = readModelStream(Response.json({ error: { message: "模型不可用" } }), "anthropic");
+  await assert.rejects(error.next(), /不可用/);
+});
+
+test("流式输出截断或耗尽额度时，已有部分文字也不能当成完整结果", async () => {
+  for (const protocol of ["openai", "anthropic"] as const) {
+    const start = protocol === "openai"
+      ? { choices: [{ delta: { content: "开始" } }] }
+      : { type: "content_block_delta", delta: { text: "开始" } };
+    const end = protocol === "openai"
+      ? { choices: [{ finish_reason: "stop" }] }
+      : { type: "message_stop" };
+    const limit = protocol === "openai"
+      ? { choices: [{ finish_reason: "length" }] }
+      : { type: "message_delta", delta: { stop_reason: "max_tokens" } };
+    const run = async (last?: object) => {
+      const stream = readModelStream(new Response(`data: ${JSON.stringify(start)}\n\n` +
+        (last ? `data: ${JSON.stringify(last)}` : "")), protocol);
+      assert.equal((await stream.next()).value, "开始");
+      return stream.next();
+    };
+    assert.equal((await run(end)).done, true);
+    await assert.rejects(run(), /中断/);
+    await assert.rejects(run(limit), /上限/);
   }
 });

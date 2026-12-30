@@ -18,6 +18,33 @@ export interface CrsRuleCandidate {
   sec_rule: string;
 }
 
+/** SecDefaultAction 作为首条指令记录（CRS 异常评分模式语义：block 继承为 pass 计分，显式 deny 才拦截） */
+export const CRS_DEFAULT_ACTION_RULE: CrsRuleCandidate = {
+  rule_id: 900001,
+  sort_order: 0,
+  name: "CRS Default Action (anomaly mode)",
+  description: "ModSecurity 官方 modsecurity.conf-recommended 默认动作：CRS 以异常评分模式运行",
+  category: "setup",
+  severity: "low",
+  action: "log",
+  variables: "-",
+  operator: "-",
+  pattern: "",
+  sec_rule: 'SecDefaultAction "phase:1,log,pass"\nSecDefaultAction "phase:2,log,pass"',
+};
+
+/** 同步和首次安装都需保留平台的评分模式指令。 */
+export function withCrsDefaults(rules: CrsRuleCandidate[]) {
+  const ids = new Set(rules.map(row => row.rule_id));
+  if (ids.size !== rules.length || ids.has(CRS_DEFAULT_ACTION_RULE.rule_id)) {
+    throw new Error("CRS 包含重复或保留的规则编号，已中止导入");
+  }
+  if (![901100, 901200, 949110].every(id => ids.has(id))) {
+    throw new Error("CRS 缺少入站异常评分初始化或阻断规则，已中止导入");
+  }
+  return [CRS_DEFAULT_ACTION_RULE, ...rules];
+}
+
 export interface CrsSkipped {
   id: number;
   file: string;
@@ -43,6 +70,12 @@ const INCLUDE_FILES = [
   "REQUEST-942-APPLICATION-ATTACK-SQLI.conf",
   "REQUEST-949-BLOCKING-EVALUATION.conf",
 ];
+
+export function validateCrsFiles(files: { name: string; content: string }[]) {
+  const names = new Set(files.filter(file => file.content.trim()).map(file => file.name.split("/").pop()));
+  const missing = INCLUDE_FILES.filter(name => !names.has(name));
+  if (missing.length) throw new Error("CRS 规则包不完整，缺少 " + missing.join("、"));
+}
 
 // 引擎支持的操作符（小写）
 const SUPPORTED_OPS = new Set([

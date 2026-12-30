@@ -35,6 +35,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { consumeChat, type ChatEvent } from "@/lib/ai/chat-events";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/lib/auth/client";
+import { useAiGeneration } from "@/app/use-ai-generation";
 import { useI18n } from "@/lib/i18n";
 
 interface ToolActivity {
@@ -46,11 +48,13 @@ interface ConfirmationRequest {
   id: string;
   tool: string;
   summary: string;
-  resolved?: "approved" | "rejected";
+  args: Record<string, unknown>;
+  resolved?: "submitted" | "approved" | "rejected";
 }
 
 interface ChangeRecord {
   changeId: string;
+  canRollback: boolean;
   summary: string;
   rolledBack?: boolean;
   rolling?: boolean;
@@ -95,6 +99,9 @@ const PROMPT_TEMPLATES = [
 
 function ChatPageInner() {
   const { t, fmt } = useI18n();
+  const { profile } = useAuth();
+  const isAdmin = !!profile && profile.role === "admin";
+  const generation = useAiGeneration();
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
@@ -141,7 +148,7 @@ function ChatPageInner() {
     if (!preset || autoSentRef.current) return;
     const timer = setTimeout(() => {
       autoSentRef.current = true;
-      void send(preset);
+      void send(preset, searchParams.get("template") ?? undefined);
     }, 0);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -242,13 +249,14 @@ function ChatPageInner() {
           id: event.confirmation_id,
           tool: event.tool,
           summary: event.summary ?? t.chat.confirmFallback,
+          args: event.args,
         },
       }));
     } else if (event.type === "change_applied" && event.change_id) {
       patchLastAssistant((m) => ({
         ...m,
         confirmation: m.confirmation ? { ...m.confirmation, resolved: "approved" } : undefined,
-        changes: [...(m.changes ?? []), { changeId: event.change_id, summary: event.summary ?? "" }],
+        changes: [...(m.changes ?? []), { changeId: event.change_id, canRollback: event.can_rollback !== false, summary: event.summary ?? "" }],
       }));
     }
   }
@@ -283,23 +291,21 @@ function ChatPageInner() {
     }
   }
 
-  function send(text?: string) {
+  function send(text?: string, template?: string) {
     const content = (text ?? input).trim();
     if (!content || abortRef.current) return;
     setInput("");
     setMessages((prev) => [...prev, { role: "user", content }, { role: "assistant", content: "" }]);
-    void requestChat("/api/chat", { message: content });
+    void requestChat("/api/chat", { message: content, template });
   }
 
   function resolveConfirmation(approved: boolean) {
     const confirmation = messages.at(-1)?.confirmation;
     if (!confirmation || confirmation.resolved || abortRef.current) return;
     void requestChat("/api/chat/confirm", { confirmation_id: confirmation.id, approved }, () => {
-      if (!approved) {
-        patchLastAssistant((m) =>
-          m.confirmation ? { ...m, confirmation: { ...m.confirmation, resolved: "rejected" } } : m
-        );
-      }
+      patchLastAssistant((m) => m.confirmation
+        ? { ...m, confirmation: { ...m.confirmation, resolved: approved ? "submitted" : "rejected" } }
+        : m);
     });
   }
 
@@ -437,10 +443,10 @@ function ChatPageInner() {
               </div>
             </div>
             <div className="grid max-w-2xl grid-cols-1 gap-2 md:grid-cols-2">
-              {PROMPT_TEMPLATES.map((tpl) => (
+              {PROMPT_TEMPLATES.filter(tpl => generation !== false || (tpl.key !== "audit" && tpl.key !== "secrule")).map((tpl) => (
                 <button
                   key={tpl.key}
-                  onClick={() => send(tpl.prompt)}
+                  onClick={() => send(tpl.prompt, tpl.key)}
                   className="rounded-md border border-border bg-raised/50 px-3 py-2.5 text-left transition-colors hover:border-phosphor/30"
                 >
                   <div className="font-mono text-[10.5px] uppercase tracking-widest text-phosphor">
@@ -500,19 +506,28 @@ function ChatPageInner() {
                         <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
                         <div className="min-w-0 flex-1">
                           <div className="text-[12.5px] font-medium text-foreground">
-                            {t.chat.pendingWrite}
+                            {m.confirmation.resolved ? t.chat.writeAction : t.chat.pendingWrite}
                             <span className="ml-2 font-mono text-[10.5px] text-warning">{m.confirmation.tool}</span>
                           </div>
                           <div className="mt-1 whitespace-pre-wrap text-[12px] leading-relaxed text-muted-foreground">
                             {m.confirmation.summary}
                           </div>
+                          <details className="mt-2 text-xs">
+                            <summary className="cursor-pointer text-muted-foreground">{t.chat.writeDetails}</summary>
+                            <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-all rounded bg-background p-2">
+                              {JSON.stringify(m.confirmation.args, null, 2)}
+                            </pre>
+                          </details>
+                          {m.confirmation.resolved === "submitted" && (
+                            <div className="mt-2 text-xs text-warning">{t.chat.submitted}</div>
+                          )}
                           {m.confirmation.resolved === "approved" && (
                             <div className="mt-2 font-mono text-[10.5px] uppercase tracking-widest text-phosphor">{t.chat.approved}</div>
                           )}
                           {m.confirmation.resolved === "rejected" && (
                             <div className="mt-2 font-mono text-[10.5px] uppercase tracking-widest text-muted-foreground">{t.chat.rejected}</div>
                           )}
-                          {!m.confirmation.resolved && i === messages.length - 1 && (
+                          {isAdmin && !m.confirmation.resolved && i === messages.length - 1 && (
                             <div className="mt-2.5 flex gap-2">
                               <Button
                                 size="sm"
@@ -554,7 +569,7 @@ function ChatPageInner() {
                           </span>
                           {c.rolledBack ? (
                             <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">{t.chat.rolledBackTag}</span>
-                          ) : (
+                          ) : isAdmin && c.canRollback && (
                             <Button
                               size="sm"
                               variant="outline"

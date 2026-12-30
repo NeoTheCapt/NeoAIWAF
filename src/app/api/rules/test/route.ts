@@ -3,15 +3,20 @@
 import { NextRequest } from "next/server";
 import { ok, fail } from "@/lib/api";
 import { parseRuleText } from "@/lib/waf/parser";
-import { evaluateRequest, buildArgs } from "@/lib/waf/engine";
+import { evaluateRequest, buildArgs, prepareEvaluation } from "@/lib/waf/engine";
 import type { WafRequestContext } from "@/lib/waf/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function stringMap(value: unknown): boolean {
+  return value === undefined || (!!value && typeof value === "object" && !Array.isArray(value)
+    && Object.values(value).every(item => typeof item === "string"));
+}
+
 export async function POST(request: NextRequest) {
   try {
-    const body = (await request.json()) as {
+    const body = (await request.json().catch(() => null)) as {
       sec_rule?: string;
       input?: {
         method?: string;
@@ -23,25 +28,28 @@ export async function POST(request: NextRequest) {
         remote_addr?: string;
       };
     };
-    if (!body.sec_rule?.trim()) return fail("SecRule 内容不能为空");
+    if (typeof body?.sec_rule !== "string" || !body.sec_rule.trim()) return fail("SecRule 内容不能为空");
 
     const { rules, errors, defaultAction } = parseRuleText(body.sec_rule);
     if (errors.length > 0) return fail(`规则解析失败: ${errors.join("; ")}`);
     if (rules.length === 0) return fail("未解析到任何有效规则");
 
     const input = body.input ?? {};
+    if (typeof input !== "object" || Array.isArray(input)
+      || ![input.headers, input.cookies, input.args].every(stringMap)
+      || [input.uri, input.method, input.body, input.remote_addr].some(field => field !== undefined && typeof field !== "string")) {
+      return fail("模拟请求格式错误，参数、请求头和 Cookie 的值必须是字符串");
+    }
     const uri = input.uri ?? "/";
-    const [path, queryString = ""] = uri.split("?");
-    const contentType = input.headers?.["content-type"] ?? "";
-    const mergedArgs = buildArgs(queryString, contentType, input.body ?? "");
+    const separator = uri.indexOf("?");
+    const path = separator < 0 ? uri : uri.slice(0, separator);
+    const queryString = separator < 0 ? "" : uri.slice(separator + 1);
+    const headers: Record<string, string> = Object.create(null);
+    for (const [k, v] of Object.entries(input.headers ?? {})) headers[k.toLowerCase()] = v;
+    const mergedArgs = buildArgs(queryString, headers["content-type"] ?? "", input.body ?? "");
     for (const [k, v] of Object.entries(input.args ?? {})) {
       if (!mergedArgs[k]) mergedArgs[k] = [];
       mergedArgs[k].push(v);
-    }
-
-    const headers: Record<string, string> = {};
-    for (const [k, v] of Object.entries(input.headers ?? {})) {
-      headers[k.toLowerCase()] = v;
     }
 
     const ctx: WafRequestContext = {
@@ -57,7 +65,9 @@ export async function POST(request: NextRequest) {
       tx: {},
     };
 
-    const result = evaluateRequest(ctx, rules, defaultAction ?? "deny");
+    const plan = prepareEvaluation(rules);
+    if (plan.errors.length) return fail(plan.errors[0]);
+    const result = evaluateRequest(ctx, plan, defaultAction ?? "deny");
     return ok({
       parsed_chains: rules.length,
       blocked: result.blocked,

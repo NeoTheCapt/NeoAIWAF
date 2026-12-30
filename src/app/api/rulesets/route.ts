@@ -1,5 +1,6 @@
 // 规则集：列表（含规则统计）/ 创建
 
+import { readPages } from "@/storage/database/pages";
 import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ensureSeed } from "@/lib/waf/seed";
@@ -12,20 +13,20 @@ export async function GET() {
   try {
     await ensureSeed();
     const client = getSupabaseClient();
-    const { data: sets, error } = await client
-      .from("rule_sets")
-      .select("id, name, version, source, description, status, is_default, created_at, updated_at")
-      .order("created_at", { ascending: true });
-    if (error) throw new Error(`查询规则集失败: ${error.message}`);
-
-    const { data: rules, error: rulesError } = await client
-      .from("waf_rules")
-      .select("rule_set_id, enabled")
-      .limit(5000);
-    if (rulesError) throw new Error(`统计规则失败: ${rulesError.message}`);
+    const [sets, rules, apps] = await Promise.all([
+      readPages("查询规则集", (from, to) => client.from("rule_sets")
+        .select("id, name, version, source, description, status, is_default, created_at, updated_at", from === 0 ? { count: "exact" } : {})
+        .order("created_at").order("id").range(from, to)),
+      readPages("统计规则", (from, to) => client.from("waf_rules")
+        .select("rule_set_id, enabled", from === 0 ? { count: "exact" } : {})
+        .order("rule_set_id").order("rule_id").range(from, to)),
+      readPages("统计绑定应用", (from, to) => client.from("protected_apps")
+        .select("rule_set_id", from === 0 ? { count: "exact" } : {})
+        .order("id").range(from, to)),
+    ]);
 
     const stats = new Map<string, { total: number; enabled: number }>();
-    for (const r of rules ?? []) {
+    for (const r of rules) {
       const entry = stats.get(r.rule_set_id) ?? { total: 0, enabled: 0 };
       entry.total += 1;
       if (r.enabled) entry.enabled += 1;
@@ -33,17 +34,13 @@ export async function GET() {
     }
 
     // 绑定应用数（protected_apps 无 FK，两步查询后内存聚合）
-    const { data: apps, error: appsError } = await client
-      .from("protected_apps")
-      .select("id, rule_set_id");
-    if (appsError) throw new Error(`统计绑定应用失败: ${appsError.message}`);
     const boundCount = new Map<string, number>();
-    for (const a of apps ?? []) {
+    for (const a of apps) {
       if (!a.rule_set_id) continue;
       boundCount.set(a.rule_set_id, (boundCount.get(a.rule_set_id) ?? 0) + 1);
     }
 
-    const items = (sets ?? []).map((s) => ({
+    const items = sets.map((s) => ({
       ...s,
       rule_count: stats.get(s.id)?.total ?? 0,
       enabled_rule_count: stats.get(s.id)?.enabled ?? 0,

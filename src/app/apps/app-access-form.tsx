@@ -1,5 +1,6 @@
 "use client";
 
+import { extraMaskHeaders } from "@/lib/waf/log-privacy";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -65,7 +66,7 @@ export const EMPTY_ACCESS_FORM: AccessFormState = {
   lcHeaders: "all",
   lcHeaderList: "",
   lcLogBody: false,
-  lcMaskHeaders: "authorization, cookie, x-api-key",
+  lcMaskHeaders: "",
 };
 
 // ---------- 解析 / 序列化辅助 ----------
@@ -139,7 +140,7 @@ export function accessFormFromApp(app: {
     lcHeaders: app.log_config?.headers ?? "all",
     lcHeaderList: (app.log_config?.header_list ?? []).join(", "),
     lcLogBody: app.log_config?.log_body ?? false,
-    lcMaskHeaders: (app.log_config?.mask_headers ?? ["authorization", "cookie", "x-api-key"]).join(", "),
+    lcMaskHeaders: extraMaskHeaders(app.log_config?.mask_headers).join(", "),
   };
 }
 
@@ -168,7 +169,7 @@ export function accessFormToPayload(state: AccessFormState): Record<string, unkn
       headers: state.lcHeaders,
       header_list: parseListInput(state.lcHeaderList).map((h) => h.toLowerCase()),
       log_body: state.lcLogBody,
-      mask_headers: parseListInput(state.lcMaskHeaders).map((h) => h.toLowerCase()),
+      mask_headers: extraMaskHeaders(parseListInput(state.lcMaskHeaders)),
     },
   };
 }
@@ -514,7 +515,7 @@ export function AccessLoggingTab({ state, onChange, t }: Props) {
           <Input
             value={state.lcMaskHeaders}
             onChange={(e) => onChange({ ...state, lcMaskHeaders: e.target.value })}
-            placeholder="authorization, cookie, x-api-key"
+            placeholder={a.lcMaskPlaceholder}
             className={monoCls}
           />
           <p className="text-[11px] text-muted-foreground">{a.lcMaskHint}</p>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState } from "react";
 import { Save } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/waf/page-header";
@@ -21,17 +21,9 @@ import { LLMConfigsCard } from "@/components/waf/llm-configs-card";
 import { GeoipCard } from "./geoip-card";
 import { CustomPagesCard } from "./custom-pages-card";
 import { AiParamsCard } from "./ai-params-card";
+import { useAuth } from "@/lib/auth/client";
+import { aiKeys, readForm, type SettingsForm, type SettingKey } from "@/lib/waf/settings-form";
 import { useI18n } from "@/lib/i18n";
-
-interface SettingsState {
-  engine_mode: string;
-  paranoia_level: number;
-  anomaly_threshold: number;
-  ai_audit_enabled: boolean;
-  log_retention_days: number;
-  chat_retention_days: number;
-  [key: string]: unknown;
-}
 
 interface ApiJson<T> {
   success: boolean;
@@ -41,66 +33,76 @@ interface ApiJson<T> {
 
 export default function SettingsPage() {
   const { t } = useI18n();
-  const [settings, setSettings] = useState<SettingsState | null>(null);
+  const { profile } = useAuth();
+  const isAdmin = profile && profile.role === "admin";
+  const [settings, setSettings] = useState<SettingsForm | null>(null);
+  const [saved, setSaved] = useState<SettingsForm | null>(null);
   const [saving, setSaving] = useState(false);
-
-  const load = useCallback(async () => {
-    const res = await fetch("/api/settings", { cache: "no-store" });
-    const json = (await res.json()) as ApiJson<{ settings: Record<string, unknown> }>;
-    if (json.success && json.data) {
-      const s = json.data.settings;
-      setSettings({
-        engine_mode: String(s.engine_mode ?? "on"),
-        paranoia_level: Number(s.paranoia_level ?? 1),
-        anomaly_threshold: Number(s.anomaly_threshold ?? 15),
-        ai_audit_enabled: Boolean(s.ai_audit_enabled ?? true),
-        log_retention_days: Number(s.log_retention_days ?? 30),
-        chat_retention_days: Number(s.chat_retention_days ?? 7),
-      });
-    } else {
-      toast.error(json.error ?? t.settings.loadFailed);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    load();
-  }, [load]);
-
-  async function saveKey(key: string, value: unknown) {
-    const res = await fetch("/api/settings", {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ key, value }),
-    });
-    const json = (await res.json()) as ApiJson<unknown>;
-    if (!json.success) {
-      toast.error(json.error ?? t.settings.saveFailed);
-      return false;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function load() {
+      setFailed(false);
+      try {
+        const res = await fetch("/api/settings", { cache: "no-store", signal });
+        const json = (await res.json()) as ApiJson<{ settings: Record<string, unknown> }>;
+        if (signal.aborted) return;
+        if (!res.ok || !json.success || !json.data) {
+          setFailed(true);
+          return;
+        }
+        const initial = readForm(json.data.settings);
+        setSaved(initial);
+        setSettings(initial);
+      } catch {
+        if (!signal.aborted) setFailed(true);
+      }
     }
-    return true;
-  }
+    void load();
+    return () => controller.abort();
+  }, [attempt]);
 
-  async function saveAll() {
-    if (!settings) return;
+  const changed = settings && saved
+    ? (Object.keys(settings) as SettingKey[]).filter(key => settings[key] !== saved[key])
+    : [];
+
+  async function save(keys: readonly SettingKey[], reset = false) {
+    if (!settings || !saved || saving) return;
+    const selected = reset ? keys : keys.filter(key => changed.includes(key));
+    if (!selected.length) return;
+    const changes = Object.fromEntries(selected.map(key => [key, reset ? "" : settings[key]]));
     setSaving(true);
-    const results = await Promise.all([
-      saveKey("engine_mode", settings.engine_mode),
-      saveKey("paranoia_level", settings.paranoia_level),
-      saveKey("anomaly_threshold", settings.anomaly_threshold),
-      saveKey("ai_audit_enabled", settings.ai_audit_enabled),
-      saveKey("log_retention_days", settings.log_retention_days),
-      saveKey("chat_retention_days", settings.chat_retention_days),
-    ]);
-    setSaving(false);
-    if (results.every(Boolean)) toast.success(t.settings.saved);
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ changes }),
+      });
+      const json = (await res.json()) as ApiJson<unknown>;
+      if (!res.ok || !json.success) return toast.error(json.error ?? t.settings.saveFailed);
+      setSaved({ ...saved, ...changes });
+      if (reset) setSettings(prev => prev && { ...prev, ...changes });
+      toast.success(reset ? t.settings.customPageReset : t.settings.saved);
+    } catch {
+      toast.error(t.settings.saveFailed);
+    } finally {
+      setSaving(false);
+    }
   }
 
   if (!settings) {
     return (
       <div>
         <PageHeader title={t.settings.title} description={t.settings.description} />
-        <Skeleton className="h-96 w-full bg-muted/40" />
+        {failed ? (
+          <div role="alert" className="flex items-center gap-2">
+            {t.settings.loadFailed}
+            <Button variant="outline" onClick={() => setAttempt(n => n + 1)}>{t.common.retry}</Button>
+          </div>
+        ) : <Skeleton className="h-96 w-full bg-muted/40" />}
       </div>
     );
   }
@@ -109,8 +111,8 @@ export default function SettingsPage() {
     <div>
       <PageHeader title={t.settings.title} description={t.settings.description}>
         <Button
-          onClick={saveAll}
-          disabled={saving}
+          onClick={() => save(changed)}
+          disabled={saving || !changed.length}
           size="sm"
           className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
         >
@@ -120,7 +122,7 @@ export default function SettingsPage() {
       </PageHeader>
 
       <div className="grid max-w-3xl grid-cols-1 gap-4">
-        <LLMConfigsCard />
+        {isAdmin && <LLMConfigsCard />}
 
         <Card className="border-border bg-card">
           <CardHeader>
@@ -147,6 +149,7 @@ export default function SettingsPage() {
                 <SelectContent className="border-border bg-popover">
                   <SelectItem value="on">{t.settings.modeOn}</SelectItem>
                   <SelectItem value="detection">{t.settings.modeDetection}</SelectItem>
+                  {settings.engine_mode === "off" && <SelectItem value="off">{t.dashboard.engineOff}</SelectItem>}
                 </SelectContent>
               </Select>
             </div>
@@ -257,13 +260,25 @@ export default function SettingsPage() {
         </Card>
 
         {/* GeoIP */}
-        <GeoipCard />
+        {isAdmin && <GeoipCard />}
 
-        {/* AI 参数 */}
-        <AiParamsCard settings={settings} setSettings={setSettings} saveKey={saveKey} />
-
-        {/* 自定义页面 */}
-        <CustomPagesCard settings={settings} setSettings={setSettings} saveKey={saveKey} />
+        {isAdmin && (
+          <>
+            <AiParamsCard
+              settings={settings}
+              update={patch => setSettings(prev => prev && { ...prev, ...patch })}
+              saving={saving}
+              dirty={aiKeys.some(key => changed.includes(key))}
+              onSave={() => save(aiKeys)}
+            />
+            <CustomPagesCard
+              settings={settings}
+              update={patch => setSettings(prev => prev && { ...prev, ...patch })}
+              saving={saving}
+              onSave={(key, reset) => save([key], reset)}
+            />
+          </>
+        )}
       </div>
     </div>
   );

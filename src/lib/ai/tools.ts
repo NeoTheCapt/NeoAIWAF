@@ -2,8 +2,16 @@
 // 工具的 description 会注入系统提示词，模型按 tool_call 协议调用
 
 import { getSupabaseClient } from "@/storage/database/supabase-client";
-import { parseRuleText } from "@/lib/waf/parser";
+import { readPages } from "@/storage/database/pages";
+import { literalPattern } from "@/lib/admin-list-query";
+import { appColumns, appDetailColumns, appLookupColumn, logColumns, logDetailColumns, logForModel, visibleSettings } from "./read-policy";
+import { confirmRuleTarget, planRuleTarget, type RuleTarget } from "./rule-target";
+import { aiSetting, appPatch, finishChange, requireChangedRow, restoreApp, reversePatch, rollbackOnce } from "./changes";
+import { invalidateSettingsCache } from "@/lib/waf/store";
+import { auditCounts, auditWindow } from "./audit-counts";
+import { readRule, ruleOptions, rulePatch } from "@/lib/waf/rule-input";
 import { triggerGatewayReload } from "@/lib/waf/reload";
+import { verdictPatch } from "@/lib/waf/verdict";
 
 export interface ToolDefinition {
   name: string;
@@ -26,49 +34,43 @@ export interface PreparedWrite {
   summary: string;
   /** 变更前快照（写入 change_logs.before_state） */
   before: unknown;
+  ruleTarget?: RuleTarget;
   targetType: string;
   targetId: string | null;
 }
 
-/**
- * 解析 AI 规则归集目标：默认归入「AI Generated Rules」规则集。
- * 集不存在则创建；草稿状态自动激活（是否参与检测仍由应用绑定决定）。
- */
-async function resolveAiRuleSetId(): Promise<string> {
+/** 准备确认卡时只查询。创建或激活规则集只在批准后进行。 */
+async function readRuleTarget(args: Record<string, unknown>): Promise<RuleTarget> {
+  const id = String(args.ruleset_id ?? "").trim();
+  const query = getSupabaseClient().from("rule_sets").select("id, name, status");
+  const { data, error } = await (id
+    ? query.eq("id", id)
+    : query.eq("source", "ai").neq("status", "archived").order("created_at").order("id").limit(1)
+  ).maybeSingle();
+  if (error) throw new Error("查询目标规则集失败");
+  return planRuleTarget(data, !!id);
+}
+
+async function resolveApprovedRuleSet(p: PreparedWrite): Promise<string> {
+  if (!p.ruleTarget) throw new Error("缺少已确认的目标规则集");
   const client = getSupabaseClient();
-  const { data: existing, error } = await client
-    .from("rule_sets")
-    .select("id, status")
-    .eq("source", "ai")
-    .neq("status", "archived")
-    .order("created_at", { ascending: true })
-    .limit(1)
-    .maybeSingle();
-  if (error) throw new Error(`查询 AI 规则集失败: ${error.message}`);
-  if (existing) {
-    if (existing.status === "draft") {
-      const { error: activateError } = await client
-        .from("rule_sets")
+  return confirmRuleTarget(p.ruleTarget, await readRuleTarget(p.args), {
+    async activate(id) {
+      const { error } = await client.from("rule_sets")
         .update({ status: "active", updated_at: new Date().toISOString() })
-        .eq("id", existing.id);
-      if (activateError) throw new Error(`激活 AI 规则集失败: ${activateError.message}`);
-    }
-    return existing.id as string;
-  }
-  const { data: created, error: createError } = await client
-    .from("rule_sets")
-    .insert({
-      name: "AI Generated Rules",
-      version: "1.0.0",
-      source: "ai",
-      description: "AI 助手创建的规则统一归集于此，命名格式 AI-<rule_id>，可按创建时间排查。绑定到应用后参与检测。",
-      status: "active",
-      is_default: false,
-    })
-    .select("id")
-    .single();
-  if (createError) throw new Error(`创建 AI 规则集失败: ${createError.message}`);
-  return created.id as string;
+        .eq("id", id).eq("status", "draft").eq("source", "ai").select("id").single();
+      if (error) throw new Error("激活 AI 规则集失败，请重新确认");
+    },
+    async create() {
+      const { data, error } = await client.from("rule_sets").insert({
+        name: "AI Generated Rules", version: "1.0.0", source: "ai",
+        description: "AI 助手创建的规则统一归集于此，绑定到应用后参与检测。",
+        status: "active", is_default: false,
+      }).select("id").single();
+      if (error) throw new Error("创建 AI 规则集失败");
+      return data.id;
+    },
+  });
 }
 
 // ---------------- 工具清单 ----------------
@@ -83,13 +85,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "get_log",
     kind: "read",
-    description: "获取单条日志完整详情（含匹配数据、研判状态）",
+    description: "获取单条日志的规则命中信息和研判状态，不返回原始请求头和请求体",
     params: `{"id": string}`,
   },
   {
     name: "get_stats",
     kind: "read",
-    description: "获取聚合统计：请求总量、拦截量、攻击类别分布、Top IP、时间趋势",
+    description: "获取指定时间内的请求和动作总量。分类、级别、研判和 Top IP 来自最近的安全事件样本，引用时注明样本量",
     params: `{"hours"?: number(默认24)}`,
   },
   {
@@ -125,7 +127,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "get_settings",
     kind: "read",
-    description: "读取平台配置（引擎开关、阻断页、通知等全部 waf_settings）",
+    description: "读取引擎模式、检测阈值、保留期限及 AI 数值配置",
     params: `{}`,
   },
   {
@@ -173,8 +175,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "update_setting",
     kind: "write",
-    description: "修改平台配置项。engine_mode 取值 on(拦截)/detection(仅记录)/off(旁路)；其他键先用 get_settings 查看现状",
-    params: `{"key": string, "value": string 或 number 或 boolean 或 object}`,
+    description: "修改 engine_mode（on 拦截、detection 仅记录、off 旁路）或 chat_retention_days（0-365 的整数，0 为永久）",
+    params: `{"key": "engine_mode"|"chat_retention_days", "value": string 或 number}`,
   },
   {
     name: "mark_log",
@@ -223,40 +225,45 @@ export async function executeReadTool(name: string, args: Record<string, unknown
         const since = new Date(Date.now() - clampHours(args.hours) * 3600_000).toISOString();
         let q = client
           .from("waf_logs")
-          .select("id, created_at, client_ip, method, uri, action, category, severity, matched_rule_id, matched_rule_name, matched_data, status_code, verdict, verdict_note")
+          .select(logColumns, { count: "exact" })
           .gte("created_at", since)
-          .order("created_at", { ascending: false })
+          .order("created_at", { ascending: false }).order("id", { ascending: false })
           .limit(clampLimit(args.limit, 20, 100));
         if (typeof args.action === "string" && args.action) q = q.eq("action", args.action);
         if (typeof args.category === "string" && args.category) q = q.eq("category", args.category);
         if (typeof args.verdict === "string" && args.verdict) q = q.eq("verdict", args.verdict);
         if (typeof args.client_ip === "string" && args.client_ip) q = q.eq("client_ip", args.client_ip);
-        if (typeof args.keyword === "string" && args.keyword) q = q.ilike("uri", `%${args.keyword}%`);
-        const { data, error } = await q;
+        if (typeof args.keyword === "string" && args.keyword) q = q.ilike("uri", literalPattern(args.keyword));
+        const { data, count, error } = await q;
         if (error) throw new Error(error.message);
-        return { ok: true, data: { total: data?.length ?? 0, items: data ?? [] } };
+        return { ok: true, data: { total: count ?? 0, items: (data ?? []).map(logForModel) } };
       }
       case "get_log": {
-        const { data, error } = await client.from("waf_logs").select("*").eq("id", String(args.id ?? "")).maybeSingle();
+        const { data, error } = await client.from("waf_logs").select(logDetailColumns).eq("id", String(args.id ?? "")).maybeSingle();
         if (error) throw new Error(error.message);
         if (!data) return { ok: false, error: "日志不存在" };
-        return { ok: true, data };
+        return { ok: true, data: logForModel(data) };
       }
       case "get_stats": {
-        const since = new Date(Date.now() - clampHours(args.hours) * 3600_000).toISOString();
-        const { data, error } = await client
-          .from("waf_logs")
-          .select("action, category, client_ip, severity, verdict")
-          .gte("created_at", since);
-        if (error) throw new Error(error.message);
-        const rows = data ?? [];
-        const byAction: Record<string, number> = {};
+        const hours = clampHours(args.hours);
+        const window = auditWindow(hours);
+        const [events, passed, sample] = await Promise.all([
+          auditCounts(client, window),
+          client.from("waf_logs").select("id", { count: "exact", head: true })
+            .eq("action", "passed").gte("created_at", window.since).lt("created_at", window.until),
+          client.from("waf_logs").select("category, client_ip, severity, verdict")
+            .in("action", ["blocked", "detected"]).gte("created_at", window.since).lt("created_at", window.until)
+            .order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1000),
+        ]);
+        if (passed.error || passed.count === null) throw new Error(passed.error?.message ?? "放行计数缺失");
+        if (sample.error) throw new Error(sample.error.message);
+        const rows = sample.data ?? [];
+        const byAction = { blocked: events.blocked, detected: events.detected, passed: passed.count };
         const byCategory: Record<string, number> = {};
         const bySeverity: Record<string, number> = {};
         const byVerdict: Record<string, number> = {};
         const ipCount = new Map<string, number>();
         for (const r of rows) {
-          byAction[r.action] = (byAction[r.action] ?? 0) + 1;
           if (r.category) byCategory[r.category] = (byCategory[r.category] ?? 0) + 1;
           if (r.severity) bySeverity[r.severity] = (bySeverity[r.severity] ?? 0) + 1;
           if (r.verdict) byVerdict[r.verdict] = (byVerdict[r.verdict] ?? 0) + 1;
@@ -264,51 +271,52 @@ export async function executeReadTool(name: string, args: Record<string, unknown
         }
         const topIps = [...ipCount.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10)
           .map(([ip, count]) => ({ ip, count }));
-        return { ok: true, data: { hours: clampHours(args.hours), total: rows.length, byAction, byCategory, bySeverity, byVerdict, topIps } };
+        return { ok: true, data: {
+          hours, ...window, total: events.event_count + passed.count, byAction,
+          sample_size: rows.length, byCategory, bySeverity, byVerdict, topIps,
+        } };
       }
       case "list_apps": {
-        const { data, error } = await client
-          .from("protected_apps")
-          .select("id, name, slug, domain, upstream_url, enabled, mode, rule_set_id, description, created_at")
-          .order("created_at", { ascending: true });
-        if (error) throw new Error(error.message);
-        return { ok: true, data: { items: data ?? [] } };
+        const items = await readPages("查询应用", (from, to) => client.from("protected_apps")
+          .select(appColumns, from === 0 ? { count: "exact" } : {})
+          .order("created_at").order("id").range(from, to));
+        return { ok: true, data: { items } };
       }
       case "get_app": {
-        const v = String(args.id_or_slug ?? "");
-        let q = client.from("protected_apps").select("*");
-        q = v.includes("-") ? q.eq("id", v) : q.eq("slug", v);
-        const { data, error } = await q.maybeSingle();
+        const v = String(args.id_or_slug ?? "").trim();
+        const { data, error } = await client.from("protected_apps").select(appDetailColumns)
+          .eq(appLookupColumn(v), v).maybeSingle();
         if (error) throw new Error(error.message);
         if (!data) return { ok: false, error: "应用不存在" };
         return { ok: true, data };
       }
       case "list_rulesets": {
-        const { data: sets, error } = await client
-          .from("rule_sets")
-          .select("id, name, version, source, status, is_default, description, created_at")
-          .order("created_at", { ascending: true });
-        if (error) throw new Error(error.message);
-        const { data: counts, error: cErr } = await client.from("waf_rules").select("rule_set_id");
-        if (cErr) throw new Error(cErr.message);
+        const [sets, counts] = await Promise.all([
+          readPages("查询规则集", (from, to) => client.from("rule_sets")
+            .select("id, name, version, source, status, is_default, description, created_at", from === 0 ? { count: "exact" } : {})
+            .order("created_at").order("id").range(from, to)),
+          readPages("统计规则", (from, to) => client.from("waf_rules")
+            .select("rule_set_id", from === 0 ? { count: "exact" } : {})
+            .order("rule_set_id").order("id").range(from, to)),
+        ]);
         const countMap = new Map<string, number>();
-        for (const r of counts ?? []) countMap.set(r.rule_set_id, (countMap.get(r.rule_set_id) ?? 0) + 1);
-        const items = (sets ?? []).map((s) => ({ ...s, rule_count: countMap.get(s.id) ?? 0 }));
+        for (const r of counts) countMap.set(r.rule_set_id, (countMap.get(r.rule_set_id) ?? 0) + 1);
+        const items = sets.map((s) => ({ ...s, rule_count: countMap.get(s.id) ?? 0 }));
         return { ok: true, data: { items } };
       }
       case "list_rules": {
         let q = client
           .from("waf_rules")
-          .select("id, rule_id, name, category, severity, action, enabled, rule_set_id, description")
-          .order("rule_id", { ascending: true })
+          .select("id, rule_id, name, category, severity, action, enabled, rule_set_id, description", { count: "exact" })
+          .order("rule_id").order("id")
           .limit(clampLimit(args.limit, 30, 200));
         if (typeof args.ruleset_id === "string" && args.ruleset_id) q = q.eq("rule_set_id", args.ruleset_id);
         if (typeof args.category === "string" && args.category) q = q.eq("category", args.category);
         if (typeof args.enabled === "boolean") q = q.eq("enabled", args.enabled);
-        if (typeof args.keyword === "string" && args.keyword) q = q.ilike("name", `%${args.keyword}%`);
-        const { data, error } = await q;
+        if (typeof args.keyword === "string" && args.keyword) q = q.ilike("name", literalPattern(args.keyword));
+        const { data, count, error } = await q;
         if (error) throw new Error(error.message);
-        return { ok: true, data: { total: data?.length ?? 0, items: data ?? [] } };
+        return { ok: true, data: { total: count ?? 0, items: data ?? [] } };
       }
       case "get_rule": {
         const v = args.id_or_rule_id;
@@ -321,7 +329,7 @@ export async function executeReadTool(name: string, args: Record<string, unknown
         return { ok: true, data };
       }
       case "get_settings": {
-        const { data, error } = await client.from("waf_settings").select("key, value, updated_at").order("key");
+        const { data, error } = await client.from("waf_settings").select("key, value, updated_at").in("key", visibleSettings).order("key");
         if (error) throw new Error(error.message);
         return { ok: true, data: { items: data ?? [] } };
       }
@@ -344,8 +352,6 @@ export async function executeReadTool(name: string, args: Record<string, unknown
 
 // ---------------- 写工具：prepare（快照 + 描述） ----------------
 
-const SEVERITIES = ["critical", "high", "medium", "low"];
-
 async function fetchRow(table: string, id: string): Promise<Record<string, unknown> | null> {
   const client = getSupabaseClient();
   const { data, error } = await client.from(table).select("*").eq("id", id).maybeSingle();
@@ -353,23 +359,15 @@ async function fetchRow(table: string, id: string): Promise<Record<string, unkno
   return (data as Record<string, unknown> | null) ?? null;
 }
 
-function validateSecRule(secRule: string): { name: string; ruleId: number; variables: string; operator: string; pattern: string; category: string; severity: string; action: string } {
-  const parsed = parseRuleText(secRule);
-  if (parsed.errors.length > 0) throw new Error(`SecRule 解析失败: ${parsed.errors.join("；")}`);
-  const chain = parsed.rules.find((c) => c.length > 0 && !c[0].marker);
-  if (!chain) throw new Error("SecRule 文本中未包含有效规则（SecAction/SecMarker 请单独说明用途）");
-  const head = chain[0];
-  if (!head.ruleId) throw new Error("规则缺少 id 动作");
-  if (head.ruleId < 1000 || head.ruleId > 9999999) throw new Error("规则 id 应在 1000-9999999 之间");
+function newRule(args: Record<string, unknown>) {
+  const fields = readRule(args.sec_rule);
+  if (fields.rule_id < 1000 || fields.rule_id > 9999999) throw new Error("规则 id 应在 1000-9999999 之间");
   return {
-    name: head.msg || `规则 ${head.ruleId}`,
-    ruleId: head.ruleId,
-    variables: head.variables.map((v) => v.collection + (v.key ? `:${v.key}` : "")).join("|"),
-    operator: head.operator,
-    pattern: head.operatorArg,
-    category: "custom",
-    severity: head.severity?.toLowerCase() ?? "medium",
-    action: head.action,
+    ...fields,
+    name: `AI-${fields.rule_id}`,
+    description: fields.name,
+    enabled: true,
+    ...ruleOptions(args),
   };
 }
 
@@ -378,29 +376,32 @@ export async function prepareWriteTool(name: string, args: Record<string, unknow
   const client = getSupabaseClient();
   switch (name) {
     case "create_rule": {
-      const secRule = String(args.sec_rule ?? "").trim();
-      if (!secRule) throw new Error("缺少 sec_rule");
-      // 未指定规则集时统一归入 AI 规则集（写回 args，apply 阶段直接使用）
-      const rulesetId = String(args.ruleset_id ?? "") || (await resolveAiRuleSetId());
-      args.ruleset_id = rulesetId;
-      const meta = validateSecRule(secRule);
-      const rs = await fetchRow("rule_sets", rulesetId);
-      if (!rs) throw new Error("目标规则集不存在");
-      const { data: dup } = await client.from("waf_rules").select("id").eq("rule_set_id", rulesetId).eq("rule_id", meta.ruleId).maybeSingle();
-      if (dup) throw new Error(`规则集内已存在 id=${meta.ruleId} 的规则`);
+      const meta = newRule(args);
+      const ruleTarget = await readRuleTarget(args);
+      if (ruleTarget.id) {
+        const { data: dup, error } = await client.from("waf_rules").select("id")
+          .eq("rule_set_id", ruleTarget.id).eq("rule_id", meta.rule_id).maybeSingle();
+        if (error) throw new Error("无法检查规则编号是否重复");
+        if (dup) throw new Error(`规则集内已存在 id=${meta.rule_id} 的规则`);
+      }
+      const prefix = ruleTarget.action === "create" ? "创建并启用规则集" :
+        ruleTarget.action === "activate" ? "激活规则集" : "在规则集";
       return {
-        tool: name, args, targetType: "rule", targetId: null, before: null,
-        summary: `在规则集「${rs.name}」中新建规则 #${meta.ruleId}（${String(args.name ?? meta.name).slice(0, 60)}，${String(args.severity ?? meta.severity)}，动作 ${String(args.action ?? meta.action)}）`,
+        tool: name, args, targetType: "rule", targetId: null, before: null, ruleTarget,
+        summary: `${prefix}「${ruleTarget.name}」${ruleTarget.action === "use" ? "中" : "，并"}新建规则 #${meta.rule_id}（${meta.name.slice(0, 60)}，${meta.severity}，动作 ${meta.action}，${meta.enabled ? "启用" : "停用"}）`,
       };
     }
     case "update_rule": {
       const id = String(args.id ?? "");
       const before = await fetchRow("waf_rules", id);
       if (!before) throw new Error("规则不存在");
-      if (typeof args.sec_rule === "string" && args.sec_rule.trim()) {
-        const meta = validateSecRule(args.sec_rule.trim());
-        const { data: dup } = await client.from("waf_rules").select("id").eq("rule_set_id", before.rule_set_id).eq("rule_id", meta.ruleId).neq("id", id).maybeSingle();
-        if (dup) throw new Error(`规则集内已存在 id=${meta.ruleId} 的规则`);
+      const patch = rulePatch(args);
+      if (patch.rule_id !== undefined) {
+        if (patch.rule_id < 1000 || patch.rule_id > 9999999) throw new Error("规则 id 应在 1000-9999999 之间");
+        const { data: dup, error } = await client.from("waf_rules").select("id")
+          .eq("rule_set_id", before.rule_set_id).eq("rule_id", patch.rule_id).neq("id", id).maybeSingle();
+        if (error) throw new Error("无法检查规则编号是否重复");
+        if (dup) throw new Error(`规则集内已存在 id=${patch.rule_id} 的规则`);
       }
       const changes: string[] = [];
       if (args.enabled !== undefined && args.enabled !== before.enabled) changes.push(args.enabled ? "启用" : "停用");
@@ -430,9 +431,10 @@ export async function prepareWriteTool(name: string, args: Record<string, unknow
       const upstream = String(args.upstream_url ?? "").trim();
       if (!appName) throw new Error("缺少应用名称");
       if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(slug)) throw new Error("slug 仅允许小写字母、数字与中划线");
-      if (!/^https?:\/\/.+/.test(upstream)) throw new Error("上游地址必须为 http(s):// 开头的合法 URL");
-      if (args.mode && !["protection", "detection"].includes(String(args.mode))) throw new Error("模式仅支持 protection / detection");
-      const { data: dup } = await client.from("protected_apps").select("id").eq("slug", slug).maybeSingle();
+      appPatch(args);
+      if (!upstream) throw new Error("上游地址不能为空");
+      const { data: dup, error } = await client.from("protected_apps").select("id").eq("slug", slug).maybeSingle();
+      if (error) throw new Error("查询应用失败");
       if (dup) throw new Error(`slug「${slug}」已被占用`);
       return {
         tool: name, args, targetType: "app", targetId: null, before: null,
@@ -441,18 +443,18 @@ export async function prepareWriteTool(name: string, args: Record<string, unknow
     }
     case "update_app": {
       const id = String(args.id ?? "");
-      const before = await fetchRow("protected_apps", id);
+      const { data: before, error } = await client.from("protected_apps")
+        .select("id, name, domain, upstream_url, mode, enabled, rule_set_id, description, updated_at")
+        .eq("id", id).maybeSingle();
+      if (error) throw new Error("无法读取应用配置");
       if (!before) throw new Error("应用不存在");
-      if (args.mode && !["protection", "detection"].includes(String(args.mode))) throw new Error("模式仅支持 protection / detection");
-      if (typeof args.upstream_url === "string" && args.upstream_url && !/^https?:\/\/.+/.test(args.upstream_url)) {
-        throw new Error("上游地址必须为 http(s):// 开头的合法 URL");
-      }
+      appPatch(args);
       const changes: string[] = [];
       if (args.mode) changes.push(`模式→${args.mode}`);
       if (args.enabled !== undefined && args.enabled !== before.enabled) changes.push(args.enabled ? "启用" : "停用");
       if (args.upstream_url) changes.push("修改上游");
       if (args.domain !== undefined) changes.push(`域名→${args.domain ?? "（清除）"}`);
-      if (args.ruleset_id) changes.push("切换规则集");
+      if (args.ruleset_id !== undefined) changes.push(args.ruleset_id ? "切换规则集" : "使用默认规则集");
       if (args.name) changes.push("改名");
       return {
         tool: name, args, targetType: "app", targetId: id, before,
@@ -469,35 +471,25 @@ export async function prepareWriteTool(name: string, args: Record<string, unknow
       };
     }
     case "update_setting": {
-      const key = String(args.key ?? "").trim();
-      if (!key) throw new Error("缺少配置键 key");
-      // 仅允许修改白名单内的配置项，防止 AI 误改/恶意修改关键配置
-      const ALLOWED_SETTING_KEYS = new Set([
-        "engine_mode", "chat_retention_days", "block_page_title", "block_page_message",
-      ]);
-      if (!ALLOWED_SETTING_KEYS.has(key)) {
-        throw new Error(`配置项 "${key}" 不在允许修改的白名单内（允许：${[...ALLOWED_SETTING_KEYS].join(", ")}）`);
-      }
-      if (key === "engine_mode" && !["on", "detection", "off"].includes(String(args.value))) {
-        throw new Error("engine_mode 仅支持 on / detection / off");
-      }
-      const { data: row } = await client.from("waf_settings").select("*").eq("key", key).maybeSingle();
+      const setting = aiSetting(args);
+      const { key, value } = setting;
+      const { data: row, error } = await client.from("waf_settings").select("key,value,updated_at").eq("key", key).maybeSingle();
+      if (error) throw new Error("读取原配置失败，已取消变更");
       return {
-        tool: name, args, targetType: "settings", targetId: key, before: row ?? null,
-        summary: `修改平台配置 ${key}：${JSON.stringify(row?.value ?? null)} → ${JSON.stringify(args.value)}`,
+        tool: name, args: setting, targetType: "settings", targetId: key, before: row ?? null,
+        summary: `修改平台配置 ${key}：${JSON.stringify(row?.value ?? null)} → ${JSON.stringify(value)}`,
       };
     }
     case "mark_log": {
+      const { verdict } = verdictPatch(args, "ai");
       const id = String(args.id ?? "");
-      const before = await fetchRow("waf_logs", id);
+      const { data: before, error } = await client.from("waf_logs")
+        .select("method, uri, verdict, verdict_note, verdict_at, verdict_by").eq("id", id).maybeSingle();
+      if (error) throw new Error("无法读取日志研判信息");
       if (!before) throw new Error("日志不存在");
-      const verdict = args.verdict;
-      if (verdict !== null && !["false_positive", "confirmed", "missed"].includes(String(verdict))) {
-        throw new Error("verdict 仅支持 false_positive / confirmed / missed / null");
-      }
       const label = verdict === null ? "清除标记" : verdict === "false_positive" ? "标记误报" : verdict === "confirmed" ? "确认攻击" : "标记漏报";
       return {
-        tool: name, args, targetType: "log", targetId: id, before: { verdict: before.verdict, verdict_note: before.verdict_note },
+        tool: name, args, targetType: "log", targetId: id, before: { verdict: before.verdict, verdict_note: before.verdict_note, verdict_at: before.verdict_at, verdict_by: before.verdict_by },
         summary: `日志研判：${label}（${before.method} ${String(before.uri ?? "").slice(0, 60)}）${args.note ? `，备注：${String(args.note).slice(0, 50)}` : ""}`,
       };
     }
@@ -505,7 +497,8 @@ export async function prepareWriteTool(name: string, args: Record<string, unknow
       const changeId = String(args.change_id ?? "");
       const change = await fetchRow("change_logs", changeId);
       if (!change) throw new Error("变更记录不存在");
-      if (change.status !== "applied") throw new Error("该变更已被回滚，不能重复回滚");
+      if (change.tool === "rollback_change") throw new Error("回滚记录不能再次回滚");
+      if (change.status !== "applied") throw new Error("该变更已处理或正在回滚");
       return {
         tool: name, args, targetType: String(change.target_type), targetId: (change.target_id as string) ?? null, before: change,
         summary: `回滚变更：${String(change.description).slice(0, 80)}`,
@@ -516,9 +509,7 @@ export async function prepareWriteTool(name: string, args: Record<string, unknow
       const report = String(args.report ?? "").trim();
       if (!title) throw new Error("缺少报告标题 title");
       if (report.length < 100) throw new Error("报告内容过短（少于 100 字符），请先生成完整审计报告再保存");
-      const rangeHours = typeof args.range_hours === "number" && Number.isFinite(args.range_hours)
-        ? Math.min(Math.max(Math.floor(args.range_hours), 1), 24 * 30)
-        : 24;
+      const rangeHours = clampHours(args.range_hours);
       return {
         tool: name, args, targetType: "audit_report", targetId: null, before: null,
         summary: `保存安全审计报告「${title.slice(0, 60)}」（统计窗口 ${rangeHours}h，正文 ${report.length} 字符）`,
@@ -560,28 +551,11 @@ export async function applyWriteTool(p: PreparedWrite): Promise<{ changeId: stri
 
   switch (p.tool) {
     case "create_rule": {
-      const secRule = String(args.sec_rule).trim();
-      const meta = validateSecRule(secRule);
-      const severity = SEVERITIES.includes(String(args.severity ?? "")) ? String(args.severity) : meta.severity;
-      // AI 规则统一命名格式：AI-<rule_id>（未显式命名时）
-      const ruleName = String(args.name ?? `AI-${meta.ruleId}`).slice(0, 255);
-      const { data, error } = await client
-        .from("waf_rules")
-        .insert({
-          rule_set_id: String(args.ruleset_id),
-          rule_id: meta.ruleId,
-          name: ruleName,
-          description: String(args.description ?? meta.name),
-          category: String(args.category ?? meta.category),
-          severity,
-          action: args.action === "log" ? "log" : meta.action,
-          enabled: args.enabled !== false,
-          variables: meta.variables.slice(0, 255),
-          operator: meta.operator,
-          pattern: meta.pattern,
-          sec_rule: secRule,
-        })
-        .select("id, rule_id, name")
+      const fields = newRule(args);
+      const rulesetId = await resolveApprovedRuleSet(p);
+      const { data, error } = await client.from("waf_rules")
+        .insert({ ...fields, rule_set_id: rulesetId })
+        .select("id, rule_id, name, updated_at")
         .single();
       if (error) throw new Error(error.message);
       after = data;
@@ -589,116 +563,94 @@ export async function applyWriteTool(p: PreparedWrite): Promise<{ changeId: stri
       break;
     }
     case "update_rule": {
-      const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
-      if (typeof args.sec_rule === "string" && args.sec_rule.trim()) {
-        const meta = validateSecRule(args.sec_rule.trim());
-        patch.sec_rule = args.sec_rule.trim();
-        patch.rule_id = meta.ruleId;
-        patch.variables = meta.variables.slice(0, 255);
-        patch.operator = meta.operator;
-        patch.pattern = meta.pattern;
-        if (!args.name) patch.name = meta.name.slice(0, 255);
-        if (!args.action) patch.action = meta.action;
-        if (!args.severity) patch.severity = meta.severity;
-      }
-      for (const k of ["name", "description", "category"] as const) {
-        if (typeof args[k] === "string") patch[k] = args[k];
-      }
-      if (typeof args.severity === "string" && SEVERITIES.includes(args.severity)) patch.severity = args.severity;
-      if (args.action === "block" || args.action === "log") patch.action = args.action;
-      if (typeof args.enabled === "boolean") patch.enabled = args.enabled;
-      const { data, error } = await client.from("waf_rules").update(patch).eq("id", String(args.id)).select("id, rule_id, name, enabled").single();
-      if (error) throw new Error(error.message);
-      after = { ...patch, id: data.id };
+      const patch = { ...rulePatch(args), updated_at: new Date().toISOString() };
+      const data = requireChangedRow(await client.from("waf_rules").update(patch)
+        .eq("id", String(args.id)).eq("updated_at", (p.before as Record<string, unknown>).updated_at)
+        .select("id, updated_at").maybeSingle(), "修改规则");
+      after = { ...patch, ...data };
       break;
     }
     case "delete_rule": {
-      const { error } = await client.from("waf_rules").delete().eq("id", String(args.id));
-      if (error) throw new Error(error.message);
+      requireChangedRow(await client.from("waf_rules").delete()
+        .eq("id", String(args.id)).eq("updated_at", (p.before as Record<string, unknown>).updated_at)
+        .select("id").maybeSingle(), "删除规则");
       after = null;
       break;
     }
     case "create_app": {
-      const { data, error } = await client
-        .from("protected_apps")
-        .insert({
-          name: String(args.name).trim(),
-          slug: String(args.slug).trim(),
-          upstream_url: String(args.upstream_url).trim(),
-          domain: args.domain ? String(args.domain) : null,
-          mode: args.mode === "detection" ? "detection" : "protection",
-          rule_set_id: args.ruleset_id ? String(args.ruleset_id) : null,
-          description: String(args.description ?? ""),
-          enabled: true,
-        })
-        .select("id, name, slug")
-        .single();
+      const { data, error } = await client.from("protected_apps")
+        .insert({ mode: "protection", ...appPatch(args), slug: String(args.slug).trim(), enabled: true })
+        .select("id, name, slug, updated_at").single();
       if (error) throw new Error(error.message);
       after = data;
       targetId = data.id as string;
       break;
     }
     case "update_app": {
-      const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
-      for (const k of ["name", "upstream_url", "description", "mode", "ruleset_id"] as const) {
-        if (args[k] !== undefined && args[k] !== null) patch[k] = args[k];
-      }
-      if (args.domain !== undefined) patch.domain = args.domain === null ? null : String(args.domain);
-      if (typeof args.enabled === "boolean") patch.enabled = args.enabled;
-      const { data, error } = await client.from("protected_apps").update(patch).eq("id", String(args.id)).select("id, name, slug, enabled, mode").single();
-      if (error) throw new Error(error.message);
-      after = { ...patch, id: data.id };
+      const patch = { ...appPatch(args), updated_at: new Date().toISOString() };
+      const data = requireChangedRow(await client.from("protected_apps").update(patch)
+        .eq("id", String(args.id)).eq("updated_at", (p.before as Record<string, unknown>).updated_at)
+        .select("id, updated_at").maybeSingle(), "修改应用");
+      after = { ...patch, ...data };
       break;
     }
     case "delete_app": {
-      const { error } = await client.from("protected_apps").delete().eq("id", String(args.id));
+      const id = String(args.id);
+      const routes = await readPages("保存应用路由快照", (from, to) => client.from("app_routes")
+        .select("*", from === 0 ? { count: "exact" } : {}).eq("app_id", id).order("id").range(from, to));
+      const before = p.before as Record<string, unknown>;
+      const { data, error } = await client.from("protected_apps").delete()
+        .eq("id", id).eq("updated_at", before.updated_at).select("id").maybeSingle();
       if (error) throw new Error(error.message);
-      after = null;
+      if (!data) throw new Error("应用已变更或删除，请重新确认操作");
+      p = { ...p, before: { ...before, app_routes: routes } };
       break;
     }
     case "update_setting": {
-      const key = String(args.key);
-      const value = args.value as never;
-      const { data, error } = await client
-        .from("waf_settings")
-        .upsert({ key, value, updated_at: new Date().toISOString() }, { onConflict: "key" })
-        .select("key, value")
-        .single();
-      if (error) throw new Error(error.message);
+      const { key, value } = aiSetting(args);
+      const before = p.before as Record<string, unknown> | null;
+      const settings = client.from("waf_settings");
+      const write = before
+        ? settings.update({ value, updated_at: new Date().toISOString() }).eq("key", key).eq("updated_at", before.updated_at)
+        : settings.insert({ key, value });
+      const data = requireChangedRow(await write.select("key, value, updated_at").maybeSingle(), "修改配置");
+      invalidateSettingsCache();
       after = data;
       break;
     }
     case "mark_log": {
-      const verdict = args.verdict === null ? null : String(args.verdict);
-      const patch = {
-        verdict,
-        verdict_note: args.note ? String(args.note) : null,
-        verdict_at: verdict ? new Date().toISOString() : null,
-      };
-      const { data, error } = await client.from("waf_logs").update(patch).eq("id", String(args.id)).select("id, verdict").single();
-      if (error) throw new Error(error.message);
-      after = patch;
+      const patch = verdictPatch(args, "ai");
+      const before = p.before as Record<string, unknown>;
+      const update = client.from("waf_logs").update(patch).eq("id", String(args.id));
+      if (before.verdict_at == null) update.is("verdict_at", null);
+      else update.eq("verdict_at", before.verdict_at);
+      after = requireChangedRow(await update.select("verdict, verdict_note, verdict_at, verdict_by").maybeSingle(), "更新研判");
       break;
     }
     case "rollback_change": {
       const change = p.before as Record<string, unknown>;
-      const rollbackResult = await executeRollback(change);
-      after = rollbackResult;
-      // 更新原变更记录状态
-      await client
-        .from("change_logs")
-        .update({ status: "rolled_back", rolled_back_at: new Date().toISOString() })
-        .eq("id", String(args.change_id));
+      after = await rollbackOnce(async (from, to) => {
+        const { data, error } = await client.from("change_logs")
+          .update({ status: to, rolled_back_at: to === "rolled_back" ? new Date().toISOString() : null })
+          .eq("id", String(args.change_id)).eq("status", from).select("id").maybeSingle();
+        if (error) throw new Error("变更状态更新失败");
+        return !!data;
+      }, () => executeRollback(change));
+      // 原记录已保留快照，回滚记录只需引用它。
+      p = { ...p, before: { change_id: change.id } };
       break;
     }
     case "save_audit_report": {
       const report = String(args.report);
+      const rangeHours = clampHours(args.range_hours);
+      const stats = await auditCounts(client, auditWindow(rangeHours));
       const { data, error } = await client
         .from("audit_reports")
         .insert({
           title: String(args.title).slice(0, 255),
           report,
-          range_hours: typeof args.range_hours === "number" ? Math.min(Math.max(Math.floor(args.range_hours), 1), 24 * 30) : 24,
+          range_hours: rangeHours,
+          stats,
           summary: args.summary ? String(args.summary).slice(0, 500) : report.replace(/[#*`>\-]/g, "").slice(0, 200),
           model: "ai-chat",
         })
@@ -713,11 +665,9 @@ export async function applyWriteTool(p: PreparedWrite): Promise<{ changeId: stri
       throw new Error(`未知写工具: ${p.tool}`);
   }
 
-  const changeId = await recordChange({ ...p, targetId }, after);
-  // 网关热生效（mark_log/save_audit_report 不影响检测链路，无需 reload）
-  if (p.tool !== "mark_log" && p.tool !== "save_audit_report") {
-    await triggerGatewayReload(`ai-tool:${p.tool}`);
-  }
+  const needsReload = p.targetType !== "log" && p.targetType !== "audit_report";
+  const changeId = await finishChange(() => recordChange({ ...p, targetId }, after),
+    needsReload ? () => triggerGatewayReload(`ai-tool:${p.tool}`) : undefined);
   return { changeId, result: { ok: true, data: { change_id: changeId, applied: p.summary } } };
 }
 
@@ -729,23 +679,37 @@ async function executeRollback(change: Record<string, unknown>): Promise<unknown
   const after = change.after_state as Record<string, unknown> | null;
 
   switch (tool) {
-    case "create_rule": {
-      const id = (after?.id as string) ?? (change.target_id as string);
-      const { error } = await client.from("waf_rules").delete().eq("id", id);
-      if (error) throw new Error(error.message);
-      return { rolled_back: "create_rule", deleted_rule_id: id };
+    case "create_rule":
+    case "create_app": {
+      const isApp = tool === "create_app";
+      const table = isApp ? "protected_apps" : "waf_rules";
+      const id = String(after?.id ?? change.target_id);
+      if (isApp) {
+        const { error, count } = await client.from("app_routes")
+          .select("id", { count: "exact", head: true }).eq("app_id", id);
+        if (error || count === null) throw new Error("无法确认应用路由状态，已取消回滚");
+        if (count > 0) throw new Error("应用创建后已添加路由，不能直接回滚创建操作");
+      }
+      let version = after?.updated_at;
+      // 老版本的创建快照只有 ID。仅在记录自创建后一直未修改时允许撤销。
+      if (!version) {
+        const row = requireChangedRow(await client.from(table).select("created_at,updated_at")
+          .eq("id", id).maybeSingle(), "查询创建记录");
+        if (!row.created_at || row.created_at !== row.updated_at) throw new Error("目标创建后已修改，不能直接回滚");
+        version = row.updated_at;
+      }
+      requireChangedRow(await client.from(table).delete().eq("id", id)
+        .eq("updated_at", version).select("id").maybeSingle(), "撤销创建");
+      return { rolled_back: tool, [isApp ? "deleted_app_id" : "deleted_rule_id"]: id };
     }
-    case "update_rule": {
-      if (!before) throw new Error("缺少变更前快照，无法回滚");
-      const { error } = await client.from("waf_rules").update({
-        name: before.name, description: before.description, category: before.category,
-        severity: before.severity, action: before.action, enabled: before.enabled,
-        variables: before.variables, operator: before.operator, pattern: before.pattern,
-        sec_rule: before.sec_rule, rule_id: before.rule_id,
-        updated_at: new Date().toISOString(),
-      }).eq("id", String(before.id));
-      if (error) throw new Error(error.message);
-      return { rolled_back: "update_rule", rule_id: before.id };
+    case "update_rule":
+    case "update_app": {
+      const { patch, id, version } = reversePatch(tool, before, after);
+      const isApp = tool === "update_app";
+      requireChangedRow(await client.from(isApp ? "protected_apps" : "waf_rules")
+        .update({ ...patch, updated_at: new Date().toISOString() }).eq("id", id)
+        .eq("updated_at", version).select("id").maybeSingle(), "回滚修改");
+      return { rolled_back: tool, [isApp ? "app_id" : "rule_id"]: id };
     }
     case "delete_rule": {
       if (!before) throw new Error("缺少变更前快照，无法回滚");
@@ -759,59 +723,67 @@ async function executeRollback(change: Record<string, unknown>): Promise<unknown
       if (error) throw new Error(error.message);
       return { rolled_back: "delete_rule", restored_rule_id: before.id };
     }
-    case "create_app": {
-      const id = (after?.id as string) ?? (change.target_id as string);
-      const { error } = await client.from("protected_apps").delete().eq("id", id);
-      if (error) throw new Error(error.message);
-      return { rolled_back: "create_app", deleted_app_id: id };
-    }
-    case "update_app": {
-      if (!before) throw new Error("缺少变更前快照，无法回滚");
-      const { error } = await client.from("protected_apps").update({
-        name: before.name, domain: before.domain, upstream_url: before.upstream_url,
-        mode: before.mode, enabled: before.enabled, rule_set_id: before.rule_set_id,
-        description: before.description, updated_at: new Date().toISOString(),
-      }).eq("id", String(before.id));
-      if (error) throw new Error(error.message);
-      return { rolled_back: "update_app", app_id: before.id };
-    }
     case "delete_app": {
       if (!before) throw new Error("缺少变更前快照，无法回滚");
-      const { error } = await client.from("protected_apps").insert({
-        id: before.id, name: before.name, slug: before.slug, domain: before.domain,
-        upstream_url: before.upstream_url, mode: before.mode, enabled: before.enabled,
-        rule_set_id: before.rule_set_id, description: before.description,
+      const id = String(before.id);
+      const restoredAt = new Date().toISOString();
+      await restoreApp(before, {
+        async insertApp(app) {
+          const { error } = await client.from("protected_apps").insert({ ...app, updated_at: restoredAt });
+          if (error) throw new Error("恢复应用失败，请核对应用标识是否已被占用");
+        },
+        async insertRoutes(routes) {
+          const { error } = await client.from("app_routes").insert(routes);
+          if (error) throw new Error("恢复应用路由失败");
+        },
+        async enable() {
+          const { error } = await client.from("protected_apps").update({ enabled: true })
+            .eq("id", id).eq("updated_at", restoredAt).select("id").single();
+          if (error) throw new Error("恢复应用启用状态失败");
+        },
+        async removeDisabled() {
+          const { error } = await client.from("protected_apps").delete()
+            .eq("id", id).eq("enabled", false).eq("updated_at", restoredAt).select("id").single();
+          if (error) throw new Error("清理未完成的恢复操作失败");
+        },
       });
-      if (error) throw new Error(error.message);
       return { rolled_back: "delete_app", restored_app_id: before.id };
     }
     case "update_setting": {
       const key = String(change.target_id);
-      if (before) {
-        const { error } = await client.from("waf_settings")
-          .update({ value: before.value as never, updated_at: new Date().toISOString() })
-          .eq("key", key);
-        if (error) throw new Error(error.message);
-      } else {
-        const { error } = await client.from("waf_settings").delete().eq("key", key);
-        if (error) throw new Error(error.message);
+      if (!after || after.key !== key) throw new Error("缺少配置变更快照");
+      let version = after.updated_at;
+      if (!version) {
+        const row = requireChangedRow(await client.from("waf_settings").select("value,updated_at")
+          .eq("key", key).maybeSingle(), "读取配置");
+        if (row.value !== after.value) throw new Error("配置已修改，不能直接回滚");
+        version = row.updated_at;
       }
+      const settings = client.from("waf_settings");
+      const write = before ? settings.update({ value: before.value, updated_at: new Date().toISOString() }) : settings.delete();
+      requireChangedRow(await write.eq("key", key).eq("updated_at", version)
+        .select("key").maybeSingle(), "回滚配置");
+      invalidateSettingsCache();
       return { rolled_back: "update_setting", key };
     }
     case "mark_log": {
       const targetId = String(change.target_id);
-      const { error } = await client.from("waf_logs").update({
+      if (!before || !after || !Object.hasOwn(after, "verdict_at")) throw new Error("缺少研判快照");
+      const update = client.from("waf_logs").update({
         verdict: (before?.verdict as string) ?? null,
         verdict_note: (before?.verdict_note as string) ?? null,
-        verdict_at: before?.verdict ? new Date().toISOString() : null,
+        verdict_at: before?.verdict_at ?? null,
+        verdict_by: before?.verdict_by ?? null,
       }).eq("id", targetId);
-      if (error) throw new Error(error.message);
+      if (after.verdict_at == null) update.is("verdict_at", null);
+      else update.eq("verdict_at", after.verdict_at);
+      requireChangedRow(await update.select("id").maybeSingle(), "回滚研判");
       return { rolled_back: "mark_log", log_id: targetId };
     }
     case "save_audit_report": {
       const id = (after?.id as string) ?? String(change.target_id);
-      const { error } = await client.from("audit_reports").delete().eq("id", id);
-      if (error) throw new Error(error.message);
+      requireChangedRow(await client.from("audit_reports").delete().eq("id", id)
+        .select("id").maybeSingle(), "撤销报告归档");
       return { rolled_back: "save_audit_report", deleted_report_id: id };
     }
     default:

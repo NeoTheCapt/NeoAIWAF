@@ -11,7 +11,6 @@ import {
   FileSearch,
   MessageSquareText,
   Settings,
-  Activity,
   Menu,
   Users,
   ShieldCheck,
@@ -123,7 +122,7 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
 
 function UserPanel() {
   const { t } = useI18n();
-  const { profile, logout } = useAuth();
+  const { profile, logout, loggingOut } = useAuth();
   if (profile === null || profile === false) return null;
   return (
     <div className="border-t border-sidebar-border px-3 py-3">
@@ -150,24 +149,12 @@ function UserPanel() {
           type="button"
           aria-label={t.auth.logout}
           title={t.auth.logout}
+          disabled={loggingOut}
           onClick={() => void logout()}
           className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-sidebar-border text-muted-foreground transition-colors hover:border-rose-400/40 hover:text-rose-400"
         >
           <LogOut className="h-3.5 w-3.5" />
         </button>
-      </div>
-    </div>
-  );
-}
-
-function EngineStatus() {
-  const { t } = useI18n();
-  return (
-    <div className="border-t border-sidebar-border px-4 py-3">
-      <div className="flex items-center gap-2 font-mono text-[10.5px] uppercase tracking-wider text-muted-foreground">
-        <Activity className="h-3.5 w-3.5 text-phosphor" />
-        <span className="pulse-dot inline-block h-1.5 w-1.5 rounded-full bg-phosphor" />
-        {t.nav.engineOnline}
       </div>
     </div>
   );
@@ -209,7 +196,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
         <NavList />
         <UserPanel />
-        <EngineStatus />
       </aside>
 
       {/* 移动端顶部栏 */}
@@ -248,7 +234,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <NavList onNavigate={() => setNavOpen(false)} />
           <UserPanel />
-          <EngineStatus />
         </SheetContent>
       </Sheet>
 

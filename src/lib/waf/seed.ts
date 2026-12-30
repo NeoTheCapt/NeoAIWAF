@@ -3,21 +3,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
-
-/** CRS 种子记录（由 scripts/import-crs.mjs 从 OWASP CRS 官方 .conf 提取，规则文本 100% 原版） */
-interface CrsSeedRule {
-  rule_id: number;
-  sort_order: number;
-  name: string;
-  description: string;
-  category: string;
-  severity: "critical" | "high" | "medium" | "low";
-  action: "block" | "log";
-  variables: string;
-  operator: string;
-  pattern: string;
-  sec_rule: string;
-}
+import { withCrsDefaults, type CrsRuleCandidate } from "./crs-parser";
 
 const CRS_RULESET_META = {
   name: "OWASP CRS 4.28 官方原版规则集",
@@ -28,25 +14,9 @@ const CRS_RULESET_META = {
     "异常评分模型（Anomaly Scoring）运行：命中计分，阈值 5 分由 949 统一评估拦截。规则文本未经任何改写。",
 };
 
-/** SecDefaultAction 作为首条指令记录（CRS 异常评分模式语义：block 继承为 pass 计分，显式 deny 才拦截） */
-const CRS_DEFAULT_ACTION_RULE: CrsSeedRule = {
-  rule_id: 900001,
-  sort_order: 0,
-  name: "CRS Default Action (anomaly mode)",
-  description: "ModSecurity 官方 modsecurity.conf-recommended 默认动作：CRS 以异常评分模式运行",
-  category: "setup",
-  severity: "low",
-  action: "log",
-  variables: "-",
-  operator: "-",
-  pattern: "",
-  sec_rule: 'SecDefaultAction "phase:1,log,pass"\nSecDefaultAction "phase:2,log,pass"',
-};
-
-function loadCrsSeedRules(): CrsSeedRule[] {
+function loadCrsSeedRules(): CrsRuleCandidate[] {
   const file = path.resolve(process.cwd(), "crs-data", "crs-rules.json");
-  const rules = JSON.parse(readFileSync(file, "utf8")) as CrsSeedRule[];
-  return [CRS_DEFAULT_ACTION_RULE, ...rules];
+  return withCrsDefaults(JSON.parse(readFileSync(file, "utf8")) as CrsRuleCandidate[]);
 }
 
 interface SeedRule {
@@ -421,13 +391,15 @@ async function doSeed(): Promise<void> {
     .select("id", { count: "exact", head: true });
   if (error) throw new Error(`检查规则集失败: ${error.message}`);
 
-  if ((count ?? 0) > 0) {
+  if (count === null) throw new Error("无法确认已有规则集数量，已暂停初始化");
+  if (count > 0) {
     // 已有环境：仅当种子版本落后时重铺内置规则集
-    const { data: versionRow } = await client
+    const { data: versionRow, error: versionError } = await client
       .from("waf_settings")
       .select("value")
       .eq("key", "seed_version")
       .maybeSingle();
+    if (versionError) throw new Error("无法读取种子版本，已暂停初始化");
     if (String(versionRow?.value ?? "") === SEED_VERSION) return;
 
     const { data: builtinSet, error: setQueryError } = await client
@@ -508,7 +480,7 @@ async function doSeed(): Promise<void> {
 
   // 5. 平台默认配置
   const { error: settingsError } = await client.from("waf_settings").insert([
-    { key: "engine_mode", value: "On" },
+    { key: "engine_mode", value: "on" },
     { key: "paranoia_level", value: 1 },
     { key: "anomaly_threshold", value: 5 },
     { key: "ai_audit_enabled", value: true },

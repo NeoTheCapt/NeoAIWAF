@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState } from "react";
 import {
   Plus,
   Pencil,
@@ -50,6 +50,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/lib/auth/client";
+import { useAiGeneration } from "@/app/use-ai-generation";
 import { useI18n } from "@/lib/i18n";
 
 interface RuleSet {
@@ -92,6 +94,8 @@ const RULE_PLACEHOLDER = `SecRule ARGS "@rx (?i)<\\\\s*script" "id:9002001,phase
 
 export default function RulesPage() {
   const { t, fmt } = useI18n();
+  const { profile } = useAuth();
+  const generation = useAiGeneration();
   const SOURCE_LABEL: Record<string, string> = {
     builtin: t.rules.sourceBuiltin,
     custom: t.rules.sourceCustom,
@@ -106,7 +110,10 @@ export default function RulesPage() {
   const [activeSetId, setActiveSetId] = useState<string | null>(null);
   const [rules, setRules] = useState<Rule[] | null>(null);
   const [total, setTotal] = useState(0);
-  const [filter, setFilter] = useState({ category: "", severity: "", q: "", enabled: "" });
+  const [page, setPage] = useState(1);
+  const pageSize = 50;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const [filter, updateFilter] = useState({ category: "", severity: "", q: "", enabled: "" });
 
   const [ruleDialog, setRuleDialog] = useState<{ open: boolean; editing: Rule | null }>({
     open: false,
@@ -122,47 +129,84 @@ export default function RulesPage() {
   const [cloneVersion, setCloneVersion] = useState("");
   const [syncing, setSyncing] = useState(false);
 
-  const loadSets = useCallback(async () => {
-    const res = await fetch("/api/rulesets", { cache: "no-store" });
-    const json = (await res.json()) as ApiJson<{ items: RuleSet[] }>;
-    if (json.success && json.data) {
-      setSets(json.data.items);
-      setActiveSetId((prev) => {
-        if (prev && json.data!.items.some((s) => s.id === prev)) return prev;
-        const def = json.data!.items.find((s) => s.is_default) ?? json.data!.items[0];
-        return def?.id ?? null;
-      });
-    } else {
-      toast.error(json.error ?? t.rules.loadSetsFailed);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const [setsRevision, setSetsRevision] = useState(0);
+  const [rulesRevision, setRulesRevision] = useState(0);
+  const [setsFailed, setSetsFailed] = useState(false);
+  const [rulesFailed, setRulesFailed] = useState(false);
+  const [cloning, setCloning] = useState(false);
+  const loadSets = () => setSetsRevision(n => n + 1);
+  const loadRules = () => setRulesRevision(n => n + 1);
 
-  const loadRules = useCallback(async () => {
+  function setFilter(next: typeof filter) {
+    setPage(1);
+    updateFilter(next);
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function load() {
+      setSetsFailed(false);
+      try {
+        const res = await fetch("/api/rulesets", { cache: "no-store", signal });
+        const json = (await res.json()) as ApiJson<{ items: RuleSet[] }>;
+        if (signal.aborted) return;
+        if (!res.ok || !json.success || !json.data) throw new Error(json.error ?? t.rules.loadSetsFailed);
+        const { items } = json.data;
+        setSets(items);
+        setActiveSetId(prev => prev && items.some(s => s.id === prev)
+          ? prev : (items.find(s => s.is_default) ?? items[0])?.id ?? null);
+        if (!items.length) {
+          setRules([]);
+          setTotal(0);
+        }
+      } catch (err) {
+        if (signal.aborted) return;
+        setSetsFailed(true);
+        toast.error(err instanceof Error ? err.message : t.rules.loadSetsFailed);
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [setsRevision, t.rules.loadSetsFailed]);
+
+  useEffect(() => {
     if (!activeSetId) return;
-    setRules(null);
-    const sp = new URLSearchParams({ set_id: activeSetId, page_size: "200" });
-    if (filter.category) sp.set("category", filter.category);
-    if (filter.severity) sp.set("severity", filter.severity);
-    if (filter.q) sp.set("q", filter.q);
-    if (filter.enabled) sp.set("enabled", filter.enabled);
-    const res = await fetch(`/api/rules?${sp.toString()}`, { cache: "no-store" });
-    const json = (await res.json()) as ApiJson<{ items: Rule[]; total: number }>;
-    if (json.success && json.data) {
-      setRules(json.data.items);
-      setTotal(json.data.total);
-    } else {
-      toast.error(json.error ?? t.rules.loadRulesFailed);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const sp = new URLSearchParams({ set_id: activeSetId, page: String(page), page_size: String(pageSize) });
+    for (const [key, value] of Object.entries(filter)) {
+      if (value) sp.set(key, value);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSetId, filter]);
-
-  useEffect(() => {
-    loadSets();
-  }, [loadSets]);
-  useEffect(() => {
-    loadRules();
-  }, [loadRules]);
+    async function load() {
+      setRules(null);
+      setRulesFailed(false);
+      try {
+        const res = await fetch(`/api/rules?${sp}`, { cache: "no-store", signal });
+        const json = (await res.json()) as ApiJson<{ items: Rule[]; total: number }>;
+        if (signal.aborted) return;
+        if (res.status === 416 && page > 1) {
+          setPage(1);
+          return;
+        }
+        if (!res.ok || !json.success || !json.data) throw new Error(json.error ?? t.rules.loadRulesFailed);
+        const last = Math.max(1, Math.ceil(json.data.total / pageSize));
+        if (page > last) {
+          setPage(last);
+          return;
+        }
+        setRules(json.data.items);
+        setTotal(json.data.total);
+      } catch (err) {
+        if (signal.aborted) return;
+        setRulesFailed(true);
+        setTotal(0);
+        toast.error(err instanceof Error ? err.message : t.rules.loadRulesFailed);
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [activeSetId, filter, page, rulesRevision, t.rules.loadRulesFailed]);
 
   const activeSet = sets?.find((s) => s.id === activeSetId) ?? null;
 
@@ -297,26 +341,35 @@ export default function RulesPage() {
       } else {
         toast.error(json.error ?? t.rules.syncFailed);
       }
+    } catch {
+      toast.error(t.rules.syncFailed);
     } finally {
       setSyncing(false);
     }
   }
 
   async function cloneSet() {
-    if (!activeSet) return;
-    const res = await fetch(`/api/rulesets/${activeSet.id}/clone`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ version: cloneVersion || undefined }),
-    });
-    const json = (await res.json()) as ApiJson<{ version: string }>;
-    if (json.success && json.data) {
-      toast.success(fmt(t.rules.clonedToast, { version: json.data.version }));
-      setCloneOpen(false);
-      setCloneVersion("");
-      loadSets();
-    } else {
-      toast.error(json.error ?? t.rules.cloneFailed);
+    if (!activeSet || cloning) return;
+    setCloning(true);
+    try {
+      const res = await fetch(`/api/rulesets/${activeSet.id}/clone`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ version: cloneVersion || undefined }),
+      });
+      const json = (await res.json()) as ApiJson<{ version: string }>;
+      if (json.success && json.data) {
+        toast.success(fmt(t.rules.clonedToast, { version: json.data.version }));
+        setCloneOpen(false);
+        setCloneVersion("");
+        loadSets();
+      } else {
+        toast.error(json.error ?? t.rules.cloneFailed);
+      }
+    } catch {
+      toast.error(t.rules.cloneFailed);
+    } finally {
+      setCloning(false);
     }
   }
 
@@ -339,10 +392,11 @@ export default function RulesPage() {
           variant="outline"
           size="sm"
           onClick={() => setAiOpen(true)}
+          disabled={generation === false}
           className="border-phosphor/40 bg-phosphor/10 text-phosphor hover:bg-phosphor/20"
         >
           <Sparkles className="mr-1 h-3.5 w-3.5" />
-          {t.rules.aiGenerate}
+          {generation === false ? t.common.aiDisabled : t.rules.aiGenerate}
         </Button>
         <Button
           size="sm"
@@ -366,13 +420,15 @@ export default function RulesPage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-2 px-3 pb-3">
-            {!sets ? (
+            {setsFailed ? (
+              <Button variant="outline" onClick={loadSets}>{t.common.retry}</Button>
+            ) : !sets ? (
               <Skeleton className="h-48 w-full bg-muted/40" />
             ) : (
               sets.map((s) => (
                 <button
                   key={s.id}
-                  onClick={() => setActiveSetId(s.id)}
+                  onClick={() => { setPage(1); setActiveSetId(s.id); }}
                   className={cn(
                     "w-full rounded-md border px-3 py-2.5 text-left transition-colors duration-150",
                     s.id === activeSetId
@@ -445,7 +501,7 @@ export default function RulesPage() {
               </CardTitle>
               {activeSet && (
                 <div className="flex items-center gap-1.5">
-                  {activeSet.source === "crs-official" && (
+                  {profile && profile.role === "admin" && activeSet.source === "crs-official" && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -477,7 +533,7 @@ export default function RulesPage() {
                       {t.rules.makeDefault}
                     </Button>
                   )}
-                  {activeSet.status === "active" && (
+                  {activeSet.status === "active" && !activeSet.is_default && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -557,7 +613,9 @@ export default function RulesPage() {
             </div>
           </CardHeader>
           <CardContent className="px-0 pb-0">
-            {!rules ? (
+            {rulesFailed ? (
+              <div className="p-5"><Button variant="outline" onClick={loadRules}>{t.common.retry}</Button></div>
+            ) : !rules ? (
               <div className="p-6">
                 <Skeleton className="h-64 w-full bg-muted/40" />
               </div>
@@ -660,6 +718,19 @@ export default function RulesPage() {
                   ))}
                 </tbody>
               </table>
+              </div>
+            )}
+            {rules && !rulesFailed && totalPages > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3 text-xs">
+                <span>{fmt(t.logs.pagination, { total, page, totalPages })}</span>
+                <div className="flex gap-2">
+                  <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => setPage(page - 1)}>
+                    {t.secLogs.prev}
+                  </Button>
+                  <Button size="sm" variant="outline" disabled={page >= totalPages} onClick={() => setPage(page + 1)}>
+                    {t.secLogs.next}
+                  </Button>
+                </div>
               </div>
             )}
           </CardContent>
@@ -766,6 +837,7 @@ export default function RulesPage() {
             </Button>
             <Button
               size="sm"
+              disabled={cloning}
               onClick={cloneSet}
               className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
             >

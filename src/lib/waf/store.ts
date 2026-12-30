@@ -1,50 +1,38 @@
 // 规则加载与编译缓存（DB -> 已解析规则链）
 
+import { AsyncCache } from "../async-cache";
+import { readPages } from "@/storage/database/pages";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import type { ParsedRule, ProtectedApp, WafRuleRow } from "./types";
+import { formDefaults, readForm } from "./settings-form";
+import { parseEngineMode, type EngineMode } from "./mode";
 import { parseRuleText } from "./parser";
+import { prepareEvaluation } from "./engine";
+import { clearPhraseCache } from "./operators";
 
-interface CacheEntry {
-  ruleChains: ParsedRule[][];
-  ruleCount: number;
-  defaultAction: "pass" | "deny";
-  loadedAt: number;
+const cache = new AsyncCache<Awaited<ReturnType<typeof compileRules>>>();
+const defaultSetCache = new AsyncCache<string | null>();
+
+/** 加载指定规则集下全部启用规则并编译（按收录顺序聚合，含 SecDefaultAction） */
+export function loadCompiledRules(ruleSetId: string) {
+  return cache.get(ruleSetId, () => compileRules(ruleSetId));
 }
 
-const cache = new Map<string, CacheEntry>();
-const CACHE_TTL_MS = 15_000;
-
-/** 加载指定规则集下全部启用规则并编译（带短 TTL 缓存；按收录顺序聚合，含 SecDefaultAction） */
-export async function loadCompiledRules(ruleSetId: string): Promise<{
-  ruleChains: ParsedRule[][];
-  ruleCount: number;
-  defaultAction: "pass" | "deny";
-  errors: string[];
-}> {
-  const cached = cache.get(ruleSetId);
-  if (cached && Date.now() - cached.loadedAt < CACHE_TTL_MS) {
-    return { ruleChains: cached.ruleChains, ruleCount: cached.ruleCount, defaultAction: cached.defaultAction, errors: [] };
-  }
-
+async function compileRules(ruleSetId: string) {
   const client = getSupabaseClient();
-  const { data, error } = await client
+  const rows = await readPages("加载规则", (from, to) => client
     .from("waf_rules")
-    .select("rule_id, name, sec_rule, enabled, sort_order")
+    .select("rule_id, sec_rule, action", from === 0 ? { count: "exact" } : {})
     .eq("rule_set_id", ruleSetId)
     .eq("enabled", true)
-    .order("sort_order", { ascending: true })
-    .order("rule_id", { ascending: true })
-    .limit(2000);
-  if (error) throw new Error(`加载规则失败: ${error.message}`);
+    .order("sort_order")
+    .order("rule_id")
+    .range(from, to));
 
-  const rows = (data ?? []) as Array<{
-    rule_id: number;
-    name: string;
-    sec_rule: string;
-    enabled: boolean;
-    sort_order: number;
-  }>;
+  return compileRuleRows(rows);
+}
 
+export function compileRuleRows(rows: Array<{ rule_id: number; sec_rule: string; action: string }>) {
   const ruleChains: ParsedRule[][] = [];
   const errors: string[] = [];
   let defaultAction: "pass" | "deny" = "deny";
@@ -55,18 +43,30 @@ export async function loadCompiledRules(ruleSetId: string): Promise<{
         errors.push(...parseErrors.map((e) => `规则 ${row.rule_id}: ${e}`));
       }
       if (rowDefault) defaultAction = rowDefault;
+      // 一条 CRS 记录还可能包含 SecMarker。只覆盖同 ID 的规则链头，
+      // 没有覆盖时保留原文中 block 继承默认动作、deny 显式阻断的区别。
+      for (const [head] of rules) {
+        if (head.marker || head.isSecAction || head.ruleId !== row.rule_id || head.action === row.action) continue;
+        if (row.action !== "log" && row.action !== "block") continue;
+        head.action = row.action;
+        head.explicitBlock = row.action === "block";
+        if (row.action === "log") head.log = true;
+      }
       ruleChains.push(...rules);
     } catch (err) {
       errors.push(`规则 ${row.rule_id} 编译失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  cache.set(ruleSetId, { ruleChains, ruleCount: ruleChains.length, defaultAction, loadedAt: Date.now() });
-  return { ruleChains, ruleCount: ruleChains.length, defaultAction, errors };
+  const plan = prepareEvaluation(ruleChains);
+  errors.push(...plan.errors);
+  return { ruleChains, plan, ruleCount: plan.sorted.length, defaultAction, errors } as const;
 }
 
 /** 使规则集缓存失效（规则变更后调用） */
 export function invalidateRuleCache(ruleSetId?: string): void {
+  defaultSetCache.clear();
+  clearPhraseCache();
   if (ruleSetId) {
     cache.delete(ruleSetId);
   } else {
@@ -77,12 +77,18 @@ export function invalidateRuleCache(ruleSetId?: string): void {
 /** 获取应用应使用的规则集 ID（应用指定 -> 默认规则集） */
 export async function resolveRuleSetId(appRuleSetId: string | null): Promise<string | null> {
   if (appRuleSetId) return appRuleSetId;
+  return defaultSetCache.get("default", fetchDefaultSetId);
+}
+
+async function fetchDefaultSetId(): Promise<string | null> {
   const client = getSupabaseClient();
   const { data, error } = await client
     .from("rule_sets")
     .select("id")
     .eq("is_default", true)
     .eq("status", "active")
+    .order("updated_at", { ascending: false })
+    .order("id")
     .limit(1)
     .maybeSingle();
   if (error) throw new Error(`查询默认规则集失败: ${error.message}`);
@@ -99,47 +105,41 @@ export interface AppDirectory {
   loadedAt: number;
 }
 
-let appDirectoryCache: AppDirectory | null = null;
-const APP_CACHE_TTL_MS = 15_000;
+const appDirectoryCache = new AsyncCache<AppDirectory>();
 
-type AppRow = Pick<
-  ProtectedApp,
-  "id" | "name" | "slug" | "domain" | "upstream_url" | "enabled" | "mode" | "rule_set_id"
->;
+export function loadAppDirectory(): Promise<AppDirectory> {
+  return appDirectoryCache.get("apps", fetchAppDirectory);
+}
 
-/** 加载应用路由目录（按域名/slug索引，带短 TTL 缓存，reload 时即时失效） */
-export async function loadAppDirectory(): Promise<AppDirectory> {
-  if (appDirectoryCache && Date.now() - appDirectoryCache.loadedAt < APP_CACHE_TTL_MS) {
-    return appDirectoryCache;
-  }
+async function fetchAppDirectory(): Promise<AppDirectory> {
   const client = getSupabaseClient();
-  const { data, error } = await client
+  const apps = await readPages("加载应用目录", (from, to) => client
     .from("protected_apps")
     .select(
-      "id, name, slug, domain, upstream_url, enabled, mode, rule_set_id, real_ip_header, real_ip_custom_header, ws_enabled, host_mode, custom_host, upstream_timeout_sec, max_body_kb, tls_enabled, tls_cert, tls_key, log_config, basic_auth, ip_acl, maintenance, header_ops",
+      "id, name, slug, domain, upstream_url, enabled, mode, rule_set_id, real_ip_header, real_ip_custom_header, ws_enabled, host_mode, custom_host, upstream_timeout_sec, max_body_kb, tls_enabled, tls_cert, tls_key, description, created_at, updated_at, log_config, basic_auth, ip_acl, maintenance, header_ops",
+      from === 0 ? { count: "exact" } : {},
     )
-    .limit(500);
-  if (error) throw new Error(`加载应用目录失败: ${error.message}`);
+    .order("id")
+    .range(from, to));
 
   const byDomain = new Map<string, ProtectedApp>();
   const bySlug = new Map<string, ProtectedApp>();
-  for (const app of (data ?? []) as AppRow[]) {
-    if (app.domain) byDomain.set(app.domain.toLowerCase(), app as ProtectedApp);
-    bySlug.set(app.slug, app as ProtectedApp);
+  for (const app of apps) {
+    if (app.domain) byDomain.set(app.domain.toLowerCase(), app);
+    bySlug.set(app.slug, app);
   }
-  appDirectoryCache = { byDomain, bySlug, loadedAt: Date.now() };
-  return appDirectoryCache;
+  return { byDomain, bySlug, loadedAt: Date.now() };
 }
 
 /** 使应用目录缓存失效（应用变更后调用） */
 export function invalidateAppCache(): void {
-  appDirectoryCache = null;
+  appDirectoryCache.clear();
 }
 
 /* ---------------- 平台设置缓存（引擎开关等热生效） ---------------- */
 
 export interface WafSettings {
-  engineMode: "on" | "off";
+  engineMode: EngineMode;
   paranoiaLevel: number;
   anomalyThreshold: number;
   aiAuditEnabled: boolean;
@@ -162,66 +162,36 @@ export interface WafSettings {
   chatRetentionDays: number;
 }
 
-let settingsCache: { settings: WafSettings; loadedAt: number } | null = null;
-const SETTINGS_CACHE_TTL_MS = 15_000;
+const settingsCache = new AsyncCache<WafSettings>();
 
-const DEFAULT_SETTINGS: WafSettings = {
-  engineMode: "on",
-  paranoiaLevel: 1,
-  anomalyThreshold: 5,
-  aiAuditEnabled: true,
-  logRetentionDays: 30,
-  blockPageHtml: "",
-  maintenancePageHtml: "",
-  aiMaxToolRounds: 8,
-  aiTemperature: 0.3,
-  aiMaxTokens: 4096,
-  aiContextMessages: 30,
-  aiSystemPrompt: "",
-  chatRetentionDays: 7,
-};
+export function loadWafSettings(): Promise<WafSettings> {
+  return settingsCache.get("settings", fetchWafSettings);
+}
 
-/** 加载平台设置（带短 TTL 缓存，reload 时即时失效） */
-export async function loadWafSettings(): Promise<WafSettings> {
-  if (settingsCache && Date.now() - settingsCache.loadedAt < SETTINGS_CACHE_TTL_MS) {
-    return settingsCache.settings;
-  }
+async function fetchWafSettings(): Promise<WafSettings> {
   const client = getSupabaseClient();
-  const { data, error } = await client.from("waf_settings").select("key, value").limit(100);
-  if (error) throw new Error(`加载平台设置失败: ${error.message}`);
-
-  const map = new Map<string, unknown>();
-  for (const row of (data ?? []) as Array<{ key: string; value: unknown }>) {
-    map.set(row.key, row.value);
-  }
-  const str = (key: string, fallback: string): string => {
-    const v = map.get(key);
-    return typeof v === "string" ? v : fallback;
+  const { data, error } = await client.from("waf_settings")
+    .select("key, value").in("key", Object.keys(formDefaults));
+  if (error) throw new Error("加载平台设置失败");
+  const settings = readForm(Object.fromEntries((data ?? []).map(row => [row.key, row.value])));
+  return {
+    engineMode: parseEngineMode(settings.engine_mode) ?? "on",
+    paranoiaLevel: settings.paranoia_level,
+    anomalyThreshold: settings.anomaly_threshold,
+    aiAuditEnabled: settings.ai_audit_enabled,
+    logRetentionDays: settings.log_retention_days,
+    blockPageHtml: settings.block_page_html,
+    maintenancePageHtml: settings.maintenance_page_html,
+    aiMaxToolRounds: settings.ai_max_tool_rounds,
+    aiTemperature: settings.ai_temperature,
+    aiMaxTokens: settings.ai_max_tokens,
+    aiContextMessages: settings.ai_context_messages,
+    aiSystemPrompt: settings.ai_system_prompt,
+    chatRetentionDays: settings.chat_retention_days,
   };
-  const num = (key: string, fallback: number): number => {
-    const v = Number(map.get(key));
-    return Number.isFinite(v) && v > 0 ? v : fallback;
-  };
-  const settings: WafSettings = {
-    engineMode: map.get("engine_mode") === "off" ? "off" : "on",
-    paranoiaLevel: num("paranoia_level", DEFAULT_SETTINGS.paranoiaLevel),
-    anomalyThreshold: num("anomaly_threshold", DEFAULT_SETTINGS.anomalyThreshold),
-    aiAuditEnabled: map.get("ai_audit_enabled") !== false,
-    logRetentionDays: num("log_retention_days", DEFAULT_SETTINGS.logRetentionDays),
-    blockPageHtml: str("block_page_html", DEFAULT_SETTINGS.blockPageHtml),
-    maintenancePageHtml: str("maintenance_page_html", DEFAULT_SETTINGS.maintenancePageHtml),
-    aiMaxToolRounds: num("ai_max_tool_rounds", DEFAULT_SETTINGS.aiMaxToolRounds),
-    aiTemperature: (() => { const v = Number(map.get("ai_temperature")); return Number.isFinite(v) && v >= 0 && v <= 2 ? v : DEFAULT_SETTINGS.aiTemperature; })(),
-    aiMaxTokens: num("ai_max_tokens", DEFAULT_SETTINGS.aiMaxTokens),
-    aiContextMessages: num("ai_context_messages", DEFAULT_SETTINGS.aiContextMessages),
-    aiSystemPrompt: str("ai_system_prompt", DEFAULT_SETTINGS.aiSystemPrompt),
-    chatRetentionDays: (() => { const v = Number(map.get("chat_retention_days")); return Number.isFinite(v) && v >= 0 ? v : DEFAULT_SETTINGS.chatRetentionDays; })(),
-  };
-  settingsCache = { settings, loadedAt: Date.now() };
-  return settings;
 }
 
 /** 使平台设置缓存失效（设置变更后调用） */
 export function invalidateSettingsCache(): void {
-  settingsCache = null;
+  settingsCache.clear();
 }

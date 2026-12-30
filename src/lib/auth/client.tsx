@@ -2,7 +2,10 @@
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { getSupabaseBrowserClient, getSupabaseBrowserClientWithRetry } from "@/lib/supabase-browser";
+import { toast } from "sonner";
+import { useI18n } from "@/lib/i18n";
+import { useSupabaseConfig } from "@/lib/supabase-config-inject";
+import { installSessionFetch } from "./session-fetch";
 
 export interface AuthProfile {
   userId: string;
@@ -15,164 +18,142 @@ export interface AuthProfile {
 interface AuthState {
   /** null=加载中, false=未登录 */
   profile: AuthProfile | null | false;
-  accessToken: string | null;
+  failure: "disabled" | "expired" | "unavailable" | null;
+  retrySession: () => void;
   logout: () => Promise<void>;
-  refreshProfile: () => Promise<void>;
+  loggingOut: boolean;
 }
 
 const AuthContext = createContext<AuthState>({
   profile: null,
-  accessToken: null,
+  failure: null,
+  retrySession: () => {},
   logout: async () => {},
-  refreshProfile: async () => {},
+  loggingOut: false,
 });
 
 export const useAuth = () => useContext(AuthContext);
-
 const LOGIN_PATH = "/login";
 
-/** 对 /api/ 请求统一注入 x-session，401 时跳登录页（/api/supabase-config 等公开端点除外） */
-function installFetchInterceptor(getToken: () => string | null, onUnauthorized: () => void) {
-  const original = window.fetch;
-  window.fetch = async (input, init) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const isApi = url.startsWith("/api/") || url.includes(`${window.location.origin}/api/`);
-    if (isApi && !url.includes("/api/supabase-config")) {
-      const token = getToken();
-      if (token) {
-        const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-        if (!headers.has("x-session")) headers.set("x-session", token);
-        init = { ...init, headers };
-      }
-    }
-    const response = await original(input, init);
-    if (isApi && response.status === 401 && !url.includes("/api/auth/")) {
-      onUnauthorized();
-    }
-    return response;
-  };
-  return () => {
-    window.fetch = original;
-  };
-}
-
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [profile, setProfile] = useState<AuthProfile | null | false>(null);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
+  const { client, failed } = useSupabaseConfig();
+  const { t } = useI18n();
+  const [profile, setProfile] = useState<AuthState["profile"]>(null);
+  const [failure, setFailure] = useState<AuthState["failure"]>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [loggingOut, setLoggingOut] = useState(false);
   const tokenRef = useRef<string | null>(null);
   const router = useRouter();
   const pathname = usePathname();
 
   useEffect(() => {
-    tokenRef.current = accessToken;
-  }, [accessToken]);
-
-  const syncProfile = useCallback(async (token: string): Promise<AuthProfile | false> => {
-    try {
-      const res = await fetch("/api/auth/session", {
-        method: "POST",
-        headers: { "x-session": token, "Content-Type": "application/json" },
-      });
-      const json = await res.json();
-      if (res.ok && json.success) return json.data as AuthProfile;
-      return false;
-    } catch {
-      return false;
+    if (!client) {
+      setProfile(failed ? false : null);
+      return;
     }
-  }, []);
+    let pending: AbortController | undefined;
 
-  useEffect(() => {
-    let cancelled = false;
-    let unsubscribe: (() => void) | undefined;
+    function clearSession() {
+      pending?.abort();
+      tokenRef.current = null;
+      setProfile(false);
+    }
 
-    void getSupabaseBrowserClientWithRetry().then((supabase) => {
-      if (cancelled) return;
+    function rejectSession(reason: "expired" | "disabled") {
+      clearSession();
+      setFailure(reason);
+      void client?.auth.signOut({ scope: "local" }).catch(() => undefined);
+    }
 
-      supabase.auth.getSession().then(async ({ data }) => {
-        if (cancelled) return;
-        const token = data.session?.access_token ?? null;
-        if (!token) {
-          setProfile(false);
+    const uninstall = installSessionFetch(() => tokenRef.current, () => rejectSession("expired"));
+
+    async function syncSession(token: string, signIn: boolean, signal: AbortSignal) {
+      try {
+        const response = await fetch("/api/auth/session", {
+          method: signIn ? "POST" : "GET",
+          mode: "same-origin",
+          cache: "no-store",
+          headers: { "x-session": token },
+          signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+        });
+        if (signal.aborted) return;
+        if (response.status === 401 || response.status === 403) {
+          rejectSession(response.status === 403 ? "disabled" : "expired");
           return;
         }
-        setAccessToken(token);
-        const p = await syncProfile(token);
-        if (cancelled) return;
-        if (!p) {
-          // 账号被禁用或同步失败 → 强制登出
-          await supabase.auth.signOut();
-          setAccessToken(null);
-          setProfile(false);
-          return;
-        }
-        setProfile(p);
-      });
-
-      const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
-        const token = session?.access_token ?? null;
-        setAccessToken(token);
-        if (!token) setProfile(false);
-      });
-      unsubscribe = () => listener.subscription.unsubscribe();
-    }).catch(() => {
-      if (!cancelled) setProfile(false);
-    });
-
-    return () => {
-      cancelled = true;
-      unsubscribe?.();
-    };
-  }, [syncProfile]);
-
-  // fetch 拦截器
-  useEffect(() => {
-    const uninstall = installFetchInterceptor(
-      () => tokenRef.current,
-      () => {
-        setProfile(false);
-        setAccessToken(null);
-        if (window.location.pathname !== LOGIN_PATH) {
-          window.location.href = LOGIN_PATH;
-        }
+        const json = await response.json();
+        if (signal.aborted) return;
+        if (!response.ok || !json.success || !json.data) throw new Error("会话同步失败");
+        setProfile(json.data);
+      } catch {
+        if (signal.aborted) return;
+        // 网络或服务暂不可用时保留 Supabase 会话，可重试校验。
+        clearSession();
+        setFailure("unavailable");
       }
-    );
-    return uninstall;
-  }, []);
-
-  // 路由守卫：未登录访问受保护页 → /login；已登录访问 /login → 首页
-  useEffect(() => {
-    if (profile === null) return; // 加载中
-    if (profile === false && pathname !== LOGIN_PATH) {
-      router.replace(LOGIN_PATH);
-    } else if (profile !== false && pathname === LOGIN_PATH) {
-      router.replace("/");
     }
+
+    // INITIAL_SESSION 同时覆盖首次加载和重试，避免 getSession 与登录事件互相覆盖。
+    const { data } = client.auth.onAuthStateChange((event, session) => {
+      if (!session) {
+        clearSession();
+        return;
+      }
+      const token = session.access_token;
+      if (tokenRef.current === token) return;
+      pending?.abort();
+      pending = new AbortController();
+      tokenRef.current = token;
+      setFailure(null);
+      if (event !== "TOKEN_REFRESHED") setProfile(null);
+      void syncSession(token, event === "SIGNED_IN", pending.signal);
+    });
+    return () => {
+      pending?.abort();
+      tokenRef.current = null;
+      data.subscription.unsubscribe();
+      uninstall();
+    };
+  }, [client, failed, attempt]);
+
+  useEffect(() => {
+    if (profile === null) return;
+    if (profile === false && pathname !== LOGIN_PATH) router.replace(LOGIN_PATH);
+    else if (profile && pathname === LOGIN_PATH) router.replace("/");
   }, [profile, pathname, router]);
 
   const logout = useCallback(async () => {
-    const token = tokenRef.current;
-    if (token) {
-      await fetch("/api/auth/event", {
-        method: "POST",
-        headers: { "x-session": token, "Content-Type": "application/json" },
-        body: JSON.stringify({ event: "logout" }),
-      }).catch(() => undefined);
+    if (!client || loggingOut) return;
+    setLoggingOut(true);
+    try {
+      const token = tokenRef.current;
+      if (token) {
+        await fetch("/api/auth/session", {
+          method: "DELETE",
+          mode: "same-origin",
+          headers: { "x-session": token },
+          signal: AbortSignal.timeout(3000),
+        }).catch(() => undefined);
+      }
+      if (tokenRef.current !== token) return;
+      const { error } = await client.auth.signOut();
+      if (error) throw error;
+      setFailure(null);
+    } catch {
+      toast.error(t.auth.logoutFailed);
+    } finally {
+      setLoggingOut(false);
     }
-    await getSupabaseBrowserClient().auth.signOut();
-    setAccessToken(null);
-    setProfile(false);
-    router.replace(LOGIN_PATH);
-  }, [router]);
+  }, [client, loggingOut, t.auth.logoutFailed]);
 
-  const refreshProfile = useCallback(async () => {
-    const token = tokenRef.current;
-    if (!token) return;
-    const p = await syncProfile(token);
-    setProfile(p);
-  }, [syncProfile]);
+  function retrySession() {
+    setFailure(null);
+    setProfile(null);
+    setAttempt(value => value + 1);
+  }
 
   return (
-    <AuthContext.Provider value={{ profile, accessToken, logout, refreshProfile }}>
+    <AuthContext.Provider value={{ profile, failure, retrySession, logout, loggingOut }}>
       {children}
     </AuthContext.Provider>
   );

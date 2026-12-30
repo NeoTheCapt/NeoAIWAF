@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { PageHeader } from "@/components/waf/page-header";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -14,8 +14,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { ChevronLeft, ChevronRight, Search } from "lucide-react";
-import { toast } from "sonner";
+import { Search } from "lucide-react";
+import { AdminPagination } from "@/components/admin-pagination";
+import { useAdminList } from "../use-admin-list";
+import { formatTime } from "@/lib/format";
 
 interface SecurityLogItem {
   id: string;
@@ -33,6 +35,7 @@ const EVENT_KEYS = [
   "login_failed",
   "logout",
   "register",
+  "user_create",
   "user_role_change",
   "user_status_change",
 ] as const;
@@ -41,53 +44,19 @@ const EVENT_COLOR: Record<string, string> = {
   login_success: "border-emerald-400/40 bg-emerald-400/10 text-emerald-400",
   login_failed: "border-rose-400/40 bg-rose-400/10 text-rose-400",
   logout: "border-slate-400/40 bg-slate-400/10 text-slate-400",
+  user_create: "border-sky-400/40 bg-sky-400/10 text-sky-400",
   register: "border-sky-400/40 bg-sky-400/10 text-sky-400",
   user_role_change: "border-amber-400/40 bg-amber-400/10 text-amber-400",
   user_status_change: "border-amber-400/40 bg-amber-400/10 text-amber-400",
 };
 
-function formatTime(iso: string): string {
-  const d = new Date(iso);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
 
 export default function SecurityLogsPage() {
   const { t } = useI18n();
-  const [items, setItems] = useState<SecurityLogItem[]>([]);
-  const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
   const [eventFilter, setEventFilter] = useState("all");
   const [q, setQ] = useState("");
-  const [loading, setLoading] = useState(true);
-  const limit = 20;
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams({ page: String(page), limit: String(limit) });
-      if (eventFilter !== "all") params.set("event", eventFilter);
-      if (q.trim()) params.set("q", q.trim());
-      const res = await fetch(`/api/admin/security-logs?${params}`);
-      const json = await res.json();
-      if (json.success) {
-        setItems(json.data.items);
-        setTotal(json.data.total);
-      } else {
-        toast.error(t.secLogs.loadFailed);
-      }
-    } catch {
-      toast.error(t.secLogs.loadFailed);
-    } finally {
-      setLoading(false);
-    }
-  }, [page, eventFilter, q, t]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const { items, total, page, setPage, loading, failed, refresh, totalPages } =
+    useAdminList<SecurityLogItem>("security", { event: eventFilter }, q);
 
   const eventLabel = (key: string): string => {
     const map = t.secLogs.events as Record<string, string>;
@@ -145,7 +114,13 @@ export default function SecurityLogsPage() {
             {loading && items.length === 0 && (
               <tr><td colSpan={5} className="px-3 py-10 text-center text-muted-foreground">…</td></tr>
             )}
-            {!loading && items.length === 0 && (
+            {failed && (
+              <tr><td colSpan={5} className="px-3 py-10 text-center text-muted-foreground">
+                {t.secLogs.loadFailed}
+                <Button variant="outline" size="sm" className="ml-2" onClick={refresh}>{t.common.retry}</Button>
+              </td></tr>
+            )}
+            {!failed && !loading && items.length === 0 && (
               <tr><td colSpan={5} className="px-3 py-10 text-center text-muted-foreground">{t.secLogs.empty}</td></tr>
             )}
             {items.map((log) => (
@@ -175,31 +150,7 @@ export default function SecurityLogsPage() {
         </table>
       </div>
 
-      <div className="mt-3 flex items-center justify-between">
-        <span className="font-mono text-[11px] text-muted-foreground">
-          {total} · {page}/{totalPages}
-        </span>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-7"
-            disabled={page <= 1}
-            onClick={() => setPage((p) => p - 1)}
-          >
-            <ChevronLeft className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-7"
-            disabled={page >= totalPages}
-            onClick={() => setPage((p) => p + 1)}
-          >
-            <ChevronRight className="h-3.5 w-3.5" />
-          </Button>
-        </div>
-      </div>
+      <AdminPagination {...{ total, page, totalPages, loading, setPage }} />
     </div>
   );
 }

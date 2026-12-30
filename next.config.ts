@@ -1,17 +1,15 @@
 import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
-  // outputFileTracingRoot: path.resolve(__dirname, '../../'),  // Uncomment and add 'import path from "path"' if needed
-  /* config options here */
+  turbopack: { root: process.cwd() },
   allowedDevOrigins: ['*.dev.coze.site'],
   images: {
-    remotePatterns: [
-      {
-        protocol: 'https',
-        hostname: '*',
-        pathname: '/**',
-      },
-    ],
+    // 控制台不需要服务端图片代理。即使后续启用优化，也不允许远程取图或跟随重定向。
+    unoptimized: true,
+    remotePatterns: [],
+    maximumRedirects: 0,
+    dangerouslyAllowLocalIP: false,
+    dangerouslyAllowSVG: false,
   },
 };
 

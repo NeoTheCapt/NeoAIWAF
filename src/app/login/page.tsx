@@ -1,17 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useState } from "react";
 import { Shield, LogIn } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAuth } from "@/lib/auth/client";
-import { getSupabaseBrowserClientAsync } from "@/lib/supabase-browser";
+import { useSupabaseConfig } from "@/lib/supabase-config-inject";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-
-const APP_NAME = "AI WAF安全平台";
 
 function LoginLangSwitch() {
   const { lang, setLang, t } = useI18n();
@@ -39,37 +36,36 @@ function LoginLangSwitch() {
 }
 
 export default function LoginPage() {
-  const router = useRouter();
-  const { profile, refreshProfile } = useAuth();
+  const { profile, failure, retrySession } = useAuth();
+  const { client, failed, retry } = useSupabaseConfig();
   const { t } = useI18n();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 已登录则直接进入平台
-  useEffect(() => {
-    if (profile) router.replace("/");
-  }, [profile, router]);
+  const busy = loading || profile !== false;
+  const sessionMessage = failed ? t.auth.configFailed : failure ? t.auth[failure] : null;
 
   const onLogin = async () => {
-    if (!email || !password || loading) return;
+    if (!client || !email.trim() || !password || busy) return;
     setLoading(true);
     setErrorMsg(null);
     try {
-      const client = await getSupabaseBrowserClientAsync();
-      const { error } = await client.auth.signInWithPassword({ email, password });
-      if (error) {
+      const { error } = await client.auth.signInWithPassword({ email: email.trim(), password });
+      if (error?.code === "invalid_credentials") {
         void fetch("/api/auth/event", {
           method: "POST",
+          mode: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ event: "login_failed", email }),
+          body: JSON.stringify({ event: "login_failed", email: email.trim() }),
         }).catch(() => undefined);
         setErrorMsg(t.auth.loginFailed);
-        return;
+      } else if (error) {
+        setErrorMsg(t.auth.unavailable);
       }
-      await refreshProfile();
-      router.replace("/");
+    } catch {
+      setErrorMsg(t.auth.unavailable);
     } finally {
       setLoading(false);
     }
@@ -91,7 +87,7 @@ export default function LoginPage() {
             NeoAIWAF
           </h1>
           <p className="mt-1 text-[11px] font-mono uppercase tracking-[0.2em] text-muted-foreground">
-            {APP_NAME} · {t.auth.consoleTagline}
+            {t.auth.consoleTagline}
           </p>
         </div>
 
@@ -133,14 +129,25 @@ export default function LoginPage() {
                 required
               />
             </div>
-            {errorMsg ? <p className="text-xs text-signal-red">{errorMsg}</p> : null}
+            {(errorMsg || sessionMessage) && (
+              <div role="alert" className="space-y-2 text-xs text-signal-red">
+                <p>{errorMsg || sessionMessage}</p>
+                {(failed || failure === "unavailable") && (
+                  <Button type="button" size="sm" variant="outline" onClick={() => {
+                    setErrorMsg(null);
+                    if (failed) retry();
+                    else retrySession();
+                  }}>{t.common.retry}</Button>
+                )}
+              </div>
+            )}
             <Button
               type="submit"
-              disabled={loading || !email || !password}
+              disabled={!client || busy || !email.trim() || !password}
               className="w-full bg-phosphor font-medium text-[#06251f] hover:bg-phosphor/90"
             >
               <LogIn className="mr-1.5 h-3.5 w-3.5" />
-              {loading ? t.common.loading : t.auth.signInButton}
+              {busy ? t.common.loading : t.auth.signInButton}
             </Button>
           </form>
         </div>

@@ -5,7 +5,7 @@ export type ChatEvent =
   | { type: "delta"; content: string }
   | { type: "tool"; name: string; status: "running" | "done" | "error"; summary?: string }
   | { type: "confirmation_required"; confirmation_id: string; tool: string; summary: string; args: Record<string, unknown> }
-  | { type: "change_applied"; change_id: string; summary: string }
+  | { type: "change_applied"; change_id: string; summary: string; can_rollback?: boolean }
   | { type: "done" }
   | { type: "error"; message: string };
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { Sparkles, FileSearch, Trash2, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
@@ -19,6 +19,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/lib/i18n";
+import { useAuth } from "@/lib/auth/client";
+import { useAiGeneration } from "@/app/use-ai-generation";
 
 interface ReportMeta {
   id: string;
@@ -53,57 +55,84 @@ interface ApiJson<T> {
 export default function AuditPage() {
   const router = useRouter();
   const { t, fmt } = useI18n();
+  const { profile } = useAuth();
+  const isAdmin = !!profile && profile.role === "admin";
+  const generation = useAiGeneration();
   const [reports, setReports] = useState<ReportMeta[] | null>(null);
   const [range, setRange] = useState("7d");
   const [detail, setDetail] = useState<ReportDetail | null>(null);
-  const streamRef = useRef<HTMLDivElement>(null);
-
-  const load = useCallback(async () => {
-    const res = await fetch("/api/audit", { cache: "no-store" });
-    const json = (await res.json()) as ApiJson<{ items: ReportMeta[] }>;
-    if (json.success && json.data) setReports(json.data.items);
-    else toast.error(json.error ?? t.audit.loadFailed);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const pending = useRef<{ id: string; controller: AbortController } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [revision, setRevision] = useState(0);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function load() {
+      setFailed(false);
+      try {
+        const res = await fetch("/api/audit", { cache: "no-store", signal });
+        const json = (await res.json()) as ApiJson<{ items: ReportMeta[] }>;
+        if (signal.aborted) return;
+        if (res.ok && json.success && json.data) setReports(json.data.items);
+        else setFailed(true);
+      } catch {
+        if (!signal.aborted) setFailed(true);
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [revision]);
+
+  useEffect(() => () => pending.current?.controller.abort(), []);
 
   /** 审计报告生成已并入 AI 助手：携带审计 prompt 模板跳转 */
   function generate() {
     const hours = range === "24h" ? 24 : range === "7d" ? 24 * 7 : 24 * 30;
     const prompt = [
       `请生成最近 ${hours} 小时的安全审计报告，按以下步骤执行：`,
-      `1. 调用 get_stats 获取统计概览，调用 query_logs（action=blocked，hours=${hours}）分析攻击趋势`,
+      `1. 调用 get_stats（hours=${hours}）获取统计概览，调用 query_logs（action=blocked，hours=${hours}）分析攻击趋势`,
       `2. 分析 TOP 攻击类型、来源 IP、目标路径，识别异常行为（扫描、撞库、单一 IP 高频）`,
       `3. 检查误报线索（同一 IP 反复命中同一规则的疑似正常业务流量）`,
       `4. 用 list_rulesets / get_settings 评估当前防护配置（规则集覆盖、引擎模式）`,
       `5. 输出结构化审计报告（概览/攻击态势/异常行为/风险研判/处置建议）`,
-      `6. 报告完成后调用 save_audit_report 保存归档（保存前我会确认）`,
+      isAdmin ? `6. 报告完成后调用 save_audit_report（range_hours=${hours}）保存归档（保存前我会确认）` : "只在当前会话展示报告。",
     ].join("\n");
-    router.push(`/chat?prompt=${encodeURIComponent(prompt)}`);
+    router.push(`/chat?template=audit&prompt=${encodeURIComponent(prompt)}`);
   }
 
   async function openReport(id: string) {
-    const res = await fetch(`/api/audit?id=${id}`, { cache: "no-store" });
-    const json = (await res.json()) as ApiJson<ReportDetail>;
-    if (json.success && json.data) {
-      setDetail(json.data);
-    } else {
-      toast.error(json.error ?? t.audit.loadFailed);
+    pending.current?.controller.abort();
+    const controller = new AbortController();
+    pending.current = { id, controller };
+    const { signal } = controller;
+    try {
+      const res = await fetch(`/api/audit?id=${id}`, { cache: "no-store", signal });
+      const json = (await res.json()) as ApiJson<ReportDetail>;
+      if (signal.aborted) return;
+      if (res.ok && json.success && json.data) setDetail(json.data);
+      else toast.error(json.error ?? t.audit.loadFailed);
+    } catch {
+      if (!signal.aborted) toast.error(t.audit.loadFailed);
+    } finally {
+      if (pending.current?.controller === controller) pending.current = null;
     }
   }
 
-  async function removeReport(id: string) {
-    const res = await fetch(`/api/audit?id=${id}`, { method: "DELETE" });
-    const json = (await res.json()) as ApiJson<unknown>;
-    if (json.success) {
+  async function removeReport(report: ReportMeta) {
+    if (!window.confirm(fmt(t.audit.confirmDelete, { title: report.title }))) return;
+    const { id } = report;
+    try {
+      const res = await fetch(`/api/audit?id=${id}`, { method: "DELETE" });
+      const json = (await res.json()) as ApiJson<unknown>;
+      if (!res.ok || !json.success) throw new Error(json.error ?? t.audit.deleteFailed);
+      if (pending.current?.id === id) pending.current.controller.abort();
+      setDetail(prev => prev?.id === id ? null : prev);
+      setReports(prev => prev?.filter(r => r.id !== id) ?? null);
+      setRevision(n => n + 1);
       toast.success(t.audit.deleted);
-      if (detail?.id === id) setDetail(null);
-      load();
-    } else {
-      toast.error(json.error ?? t.audit.deleteFailed);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t.audit.deleteFailed);
     }
   }
 
@@ -124,11 +153,12 @@ export default function AuditPage() {
         </Select>
         <Button
           onClick={generate}
+          disabled={generation === false}
           size="sm"
           className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
         >
           <Sparkles className="mr-1 h-3.5 w-3.5" />
-          {t.audit.generate}
+          {generation === false ? t.common.aiDisabled : t.audit.generate}
         </Button>
       </PageHeader>
 
@@ -141,7 +171,12 @@ export default function AuditPage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-2 px-3 pb-3">
-            {!reports ? (
+            {failed ? (
+              <div role="alert" className="flex items-center gap-2">
+                {t.audit.loadFailed}
+                <Button variant="outline" onClick={() => setRevision(n => n + 1)}>{t.common.retry}</Button>
+              </div>
+            ) : !reports ? (
               <Skeleton className="h-48 w-full bg-muted/40" />
             ) : reports.length === 0 ? (
               <div className="flex h-32 flex-col items-center justify-center gap-2 text-[12.5px] text-muted-foreground">
@@ -165,24 +200,25 @@ export default function AuditPage() {
                       {r.title}
                     </span>
                     <div className="flex items-center gap-1">
-                      <Button
+                      {isAdmin && <Button
                         variant="ghost"
                         size="icon"
-                        className="h-6 w-6 opacity-0 transition-opacity group-hover:opacity-100"
+                        aria-label={t.common.delete}
+                        className="h-6 w-6 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
                         onClick={(e) => {
                           e.stopPropagation();
-                          removeReport(r.id);
+                          void removeReport(r);
                         }}
                       >
                         <Trash2 className="h-3 w-3 text-muted-foreground" />
-                      </Button>
+                      </Button>}
                       <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
                     </div>
                   </div>
                   <div className="mt-1 flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground">
                     <span>{formatTime(r.created_at)}</span>
                     <span>{rangeLabel(r.range_hours, t.audit)}</span>
-                    <span>{fmt(t.audit.summaryEvents, { count: r.stats?.event_count ?? 0 })}</span>
+                    {r.stats?.event_count != null && <span>{fmt(t.audit.summaryEvents, { count: r.stats.event_count })}</span>}
                     {r.stats?.blocked !== undefined && (
                       <span className="text-[#fb4d6d]">{fmt(t.audit.summaryBlocked, { count: r.stats.blocked })}</span>
                     )}
@@ -208,7 +244,7 @@ export default function AuditPage() {
               </div>
             )}
             {viewingText && (
-              <div ref={streamRef} className="max-w-none">
+              <div className="max-w-none">
                 <Markdown content={viewingText} />
               </div>
             )}

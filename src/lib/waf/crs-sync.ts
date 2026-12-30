@@ -3,16 +3,24 @@
  * 解析后按 rule_id 差异合并进平台的 CRS 原版规则集，并刷新 .data 词表与网关缓存。
  * 解析语义与种子生成（scripts/import-crs.mjs）完全一致，不会产生虚假 diff。
  */
+import { readPages } from "@/storage/database/pages";
 import fs from "node:fs";
-import os from "node:os";
+import { readArchive } from "./archive";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
-import { parseCrsFiles, type CrsRuleCandidate } from "@/lib/waf/crs-parser";
+import { parseCrsFiles, validateCrsFiles, withCrsDefaults, type CrsRuleCandidate } from "@/lib/waf/crs-parser";
 import { triggerGatewayReload } from "@/lib/waf/reload";
+import { compileRuleRows, invalidateRuleCache } from "./store";
 
 const REPO = "coreruleset/coreruleset";
 const UA = "NeoAIWAF-CRS-Sync";
+
+export function crsVersion(value: unknown): string {
+  if (typeof value !== "string" || !/^v?\d+\.\d+\.\d+$/i.test(value) || value.length > 32) {
+    throw new Error("CRS 版本号应为正式版本，例如 4.28.0");
+  }
+  return value.replace(/^v/i, "");
+}
 
 export interface CrsSyncReport {
   status: "synced" | "already_latest";
@@ -45,8 +53,8 @@ export async function fetchLatestCrsVersion(): Promise<string> {
         signal: AbortSignal.timeout(15_000),
       });
       const location = res.headers.get("location") ?? "";
-      const m = location.match(/\/releases\/tag\/v?([\d.]+)/);
-      if (m) return m[1];
+      const m = location.match(/\/releases\/tag\/v?(\d+\.\d+\.\d+)$/);
+      if (m) return crsVersion(m[1]);
     } catch {
       // 继续走 API 回退
     }
@@ -59,7 +67,7 @@ export async function fetchLatestCrsVersion(): Promise<string> {
   const data = (await res.json()) as { tag_name?: string };
   const tag = data.tag_name?.trim();
   if (!tag) throw new Error("上游返回缺少 tag_name");
-  return tag.replace(/^v/i, "");
+  return crsVersion(tag);
 }
 
 /** 下载并解析指定版本的 CRS 源码包（tag 归档，任何 release 都稳定存在）。 */
@@ -71,30 +79,18 @@ async function downloadAndParse(version: string): Promise<{
   const url = `https://github.com/${REPO}/archive/refs/tags/v${version}.tar.gz`;
   const res = await fetch(url, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(120_000) });
   if (!res.ok) throw new Error(`下载上游规则包失败（HTTP ${res.status}）：${url}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "crs-sync-"));
-  try {
-    const tgz = path.join(tmp, "crs.tar.gz");
-    fs.writeFileSync(tgz, buf);
-    execFileSync("tar", ["xzf", tgz, "-C", tmp]);
-    const root = fs.readdirSync(tmp).find((d) => d.startsWith("coreruleset-"));
-    if (!root) throw new Error("解压结果缺少 coreruleset- 目录");
-    const rulesDir = path.join(tmp, root, "rules");
-    const files = fs.readdirSync(rulesDir)
-      .filter((f) => f.endsWith(".conf") || f.endsWith(".data"))
-      .map((f) => ({ name: `rules/${f}`, content: fs.readFileSync(path.join(rulesDir, f), "utf-8") }));
-
-    // 本地 crs-data 已有的词表文件也视为可用（pmFromFile 兼容性检查）
-    const crsDataDir = path.resolve(process.cwd(), "crs-data");
-    const localData = new Set(
-      fs.existsSync(crsDataDir) ? fs.readdirSync(crsDataDir).filter((f) => f.endsWith(".data")) : [],
-    );
-    const parsed = parseCrsFiles(files, version, localData);
-    return { rules: parsed.rules, skippedCount: parsed.skipped.length, dataFiles: parsed.dataFiles };
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  const archive = await readArchive(res, path => {
+    const match = /^coreruleset-[^/]+\/(rules\/[\w.-]+\.(?:conf|data))$/.exec(path);
+    return match?.[1] ?? null;
+  }, 64 * 1024 * 1024);
+  const files = Array.from(archive, ([name, bytes]) => ({ name, content: bytes.toString("utf8") }));
+  const crsDataDir = path.resolve(process.cwd(), "crs-data");
+  const localData = new Set(
+    fs.existsSync(crsDataDir) ? fs.readdirSync(crsDataDir).filter((f) => f.endsWith(".data")) : [],
+  );
+  validateCrsFiles(files);
+  const parsed = parseCrsFiles(files, version, localData);
+  return { rules: parsed.rules, skippedCount: parsed.skipped.length, dataFiles: parsed.dataFiles };
 }
 
 /** 与种子记录对齐的内容字段（enabled 刻意不在内——保留用户本地开关调整） */
@@ -111,7 +107,7 @@ export async function syncCrsRuleSet(ruleSetId: string, opts: { version?: string
   if (setErr || !set) throw new Error("规则集不存在");
   if (set.source !== "crs-official") throw new Error("仅 CRS 官方原版规则集支持上游同步");
 
-  const targetVersion = opts.version ?? (await fetchLatestCrsVersion());
+  const targetVersion = crsVersion(opts.version ?? (await fetchLatestCrsVersion()));
   const fromVersion = set.version ?? "0";
   if (targetVersion === fromVersion && !opts.force) {
     return {
@@ -120,14 +116,18 @@ export async function syncCrsRuleSet(ruleSetId: string, opts: { version?: string
     };
   }
 
-  const { rules, skippedCount, dataFiles } = await downloadAndParse(targetVersion);
-  if (rules.length === 0) throw new Error("上游包解析结果为空，已中止同步（本地规则未改动）");
+  const { rules: upstream, skippedCount, dataFiles } = await downloadAndParse(targetVersion);
+  const rules = withCrsDefaults(upstream);
+  const compiled = compileRuleRows(rules);
+  if (compiled.errors.length) throw new Error("同步前编译校验失败，" + compiled.errors[0]);
+  const crsDataDir = path.resolve(process.cwd(), "crs-data");
+  fs.mkdirSync(crsDataDir, { recursive: true });
+  fs.accessSync(crsDataDir, fs.constants.W_OK);
 
-  const { data: existing, error: exErr } = await client
-    .from("waf_rules").select("id, rule_id, sort_order, name, description, category, severity, action, variables, operator, pattern, sec_rule, enabled")
-    .eq("rule_set_id", ruleSetId);
-  if (exErr) throw new Error(`读取现有规则失败：${exErr.message}`);
-  const byRuleId = new Map((existing ?? []).map((r) => [r.rule_id as number, r]));
+  const existing = await readPages("读取现有规则", (from, to) => client
+    .from("waf_rules").select("id, rule_id, sort_order, name, description, category, severity, action, variables, operator, pattern, sec_rule, enabled", from === 0 ? { count: "exact" } : {})
+    .eq("rule_set_id", ruleSetId).order("rule_id").range(from, to));
+  const byRuleId = new Map(existing.map((r) => [r.rule_id as number, r]));
 
   let added = 0;
   let updated = 0;
@@ -164,14 +164,19 @@ export async function syncCrsRuleSet(ruleSetId: string, opts: { version?: string
 
   // 刷新 .data 词表（pmFromFile 依赖）
   let dataFilesUpdated = 0;
-  const crsDataDir = path.resolve(process.cwd(), "crs-data");
-  fs.mkdirSync(crsDataDir, { recursive: true });
   for (const f of dataFiles) {
     const safe = path.basename(f.name);
     const target = path.join(crsDataDir, safe);
     const prev = fs.existsSync(target) ? fs.readFileSync(target, "utf-8") : null;
     if (prev !== f.content) {
-      fs.writeFileSync(target, f.content);
+      // 同目录原子替换，网关重载时不会读到写了一半的词表。
+      const staged = target + ".tmp-" + crypto.randomUUID();
+      try {
+        fs.writeFileSync(staged, f.content, { flag: "wx" });
+        fs.renameSync(staged, target);
+      } finally {
+        fs.rmSync(staged, { force: true });
+      }
       dataFilesUpdated++;
     }
   }
@@ -184,7 +189,8 @@ export async function syncCrsRuleSet(ruleSetId: string, opts: { version?: string
   }).eq("id", ruleSetId);
   if (upErr) throw new Error(`更新规则集信息失败：${upErr.message}`);
 
-  void triggerGatewayReload("crs-upstream-sync");
+  invalidateRuleCache(ruleSetId);
+  await triggerGatewayReload("crs-upstream-sync");
 
   return {
     status: "synced",
@@ -193,7 +199,7 @@ export async function syncCrsRuleSet(ruleSetId: string, opts: { version?: string
     added,
     updated,
     removed,
-    total_upstream: rules.length,
+    total_upstream: upstream.length,
     skipped_unsupported: skippedCount,
     data_files_updated: dataFilesUpdated,
   };
