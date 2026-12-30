@@ -13,21 +13,7 @@ import {
   type PreparedWrite,
 } from "@/lib/ai/tools";
 import { sysLog } from "@/lib/system-log";
-
-// ---------------- SSE 事件 ----------------
-
-export type ChatEvent =
-  | { type: "session"; session_id: string }
-  | { type: "delta"; content: string }
-  | { type: "tool"; name: string; status: "running" | "done" | "error"; summary?: string }
-  | { type: "confirmation_required"; confirmation_id: string; tool: string; summary: string; args: Record<string, unknown> }
-  | { type: "change_applied"; change_id: string; summary: string }
-  | { type: "done" }
-  | { type: "error"; message: string };
-
-export function encodeEvent(event: ChatEvent): string {
-  return `data: ${JSON.stringify(event)}\n\n`;
-}
+import type { ChatEvent } from "./chat-events";
 
 // ---------------- 提示词 ----------------
 
@@ -136,7 +122,6 @@ export function removePendingConfirmation(id: string): void {
 
 // ---------------- 编排主流程 ----------------
 
-const MAX_TOOL_ROUNDS = 8;
 const TOOL_RESULT_LIMIT = 6000;
 
 function truncateResult(data: unknown): string {

@@ -23,7 +23,7 @@ async function resolveMinLevel(): Promise<LogLevel> {
   try {
     const client = getSupabaseClient();
     const { data } = await client
-      .from("platform_settings")
+      .from("waf_settings")
       .select("value")
       .eq("key", "system_log_level")
       .maybeSingle();

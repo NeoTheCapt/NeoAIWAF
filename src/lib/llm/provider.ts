@@ -4,6 +4,7 @@
 import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { createLLMClient } from "@/lib/llm";
+import { readModelStream, readModelText } from "./response";
 import { logAiCall } from "@/lib/system-log";
 
 export type LLMProvider = "coze-default" | "openai-compatible" | "anthropic";
@@ -58,12 +59,16 @@ export type ActiveLLMConfig = LLMConfigRow | null;
 // ---- 生效配置缓存（10s TTL） ----
 let activeCache: { at: number; value: ActiveLLMConfig } | null = null;
 
+let configRevision = 0;
+
 export function invalidateLLMConfigCache(): void {
+  configRevision++;
   activeCache = null;
 }
 
 export async function resolveActiveConfig(): Promise<ActiveLLMConfig> {
   if (activeCache && Date.now() - activeCache.at < 10_000) return activeCache.value;
+  const revision = configRevision;
   const client = getSupabaseClient();
   const { data, error } = await client
     .from("llm_configs")
@@ -72,36 +77,11 @@ export async function resolveActiveConfig(): Promise<ActiveLLMConfig> {
     .order("is_default", { ascending: false })
     .order("updated_at", { ascending: false })
     .limit(1);
-  const row = !error && data && data.length > 0 ? (data[0] as LLMConfigRow) : null;
+  if (revision !== configRevision) return resolveActiveConfig();
+  if (error) throw new Error("读取模型配置失败，请稍后重试");
+  const row = (data?.[0] as LLMConfigRow | undefined) ?? null;
   activeCache = { at: Date.now(), value: row };
   return row;
-}
-
-// ---- SSE 通用解析 ----
-
-async function* iterateSSE(response: Response): AsyncGenerator<string> {
-  if (!response.body) throw new Error("上游响应无数据流");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx: number;
-    while ((idx = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, idx).trimEnd();
-      buffer = buffer.slice(idx + 1);
-      if (line.startsWith("data:")) {
-        const payload = line.slice(5).trim();
-        if (payload) yield payload;
-      }
-    }
-  }
-  if (buffer.trim().startsWith("data:")) {
-    const payload = buffer.trim().slice(5).trim();
-    if (payload) yield payload;
-  }
 }
 
 function upstreamErrorText(status: number, body: string): string {
@@ -130,7 +110,7 @@ function openaiUrl(baseUrl: string, path: string): string {
  */
 export function needsMaxCompletionTokens(model: string | null): boolean {
   if (!model) return false;
-  const m = model.toLowerCase();
+  const m = model.split("/").pop()?.trim().toLowerCase() ?? "";
   // OpenAI o1/o3/o4 推理模型以及 GPT-5 系列均要求 max_completion_tokens。
   return /^(?:o[134]|gpt-5)(?:[.\-]|$)/.test(m);
 }
@@ -159,10 +139,11 @@ async function openaiRequest(
   const body: Record<string, unknown> = {
     model: row.model ?? "",
     messages,
-    stream,
     ...extra,
+    stream,
   };
-  if (supportsCustomTemperature(row.model)) {
+  const model = typeof body.model === "string" ? body.model : row.model;
+  if (supportsCustomTemperature(model)) {
     // extra_params 显式设置 temperature 时最高优先，不再覆盖
     if (params.temperature !== undefined && !("temperature" in extra)) {
       body.temperature = params.temperature;
@@ -171,58 +152,56 @@ async function openaiRequest(
     // 同时移除 extra_params 中可能配置的 temperature，避免推理模型返回 400。
     delete body.temperature;
   }
-  // 如果 extra_params 已显式设置了 max_completion_tokens 或 max_tokens，则不重复设置
-  const hasManualTokenParam =
-    "max_completion_tokens" in extra || "max_tokens" in extra;
-  if (params.maxTokens !== undefined && !hasManualTokenParam) {
-    if (needsMaxCompletionTokens(row.model)) {
-      body.max_completion_tokens = params.maxTokens;
-    } else {
-      body.max_tokens = params.maxTokens;
-    }
+  // 保留自定义上限，但只发送一个与模型兼容的字段。
+  const limit = extra.max_completion_tokens ?? extra.max_tokens ?? params.maxTokens;
+  delete body.max_tokens;
+  delete body.max_completion_tokens;
+  if (limit !== undefined) {
+    const useCompletion = extra.max_completion_tokens != null || needsMaxCompletionTokens(model);
+    body[useCompletion ? "max_completion_tokens" : "max_tokens"] = limit;
   }
   // 推理强度：纯模型配置参数（extra_params 显式设置最高优先）；非推理模型不发送，避免 400
-  if (supportsReasoningEffort(row.model)) {
+  if (supportsReasoningEffort(model)) {
     const effort = (extra.reasoning_effort as string | undefined) ?? row.reasoning_effort;
     if (effort) body.reasoning_effort = effort;
   } else {
     delete body.reasoning_effort;
   }
-  const response = await fetch(openaiUrl(row.base_url ?? "", "/chat/completions"), {
+  const signal = AbortSignal.timeout(120_000);
+  const send = () => fetch(openaiUrl(row.base_url ?? "", "/chat/completions"), {
     method: "POST",
     headers: {
       "content-type": "application/json",
       ...(row.api_key ? { authorization: `Bearer ${row.api_key}` } : {}),
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(120_000),
+    signal,
   });
+  const response = await send();
   if (!response.ok) {
-    throw new Error(upstreamErrorText(response.status, await response.text()));
+    const message = upstreamErrorText(response.status, await response.text());
+    // 自定义部署名无法判断模型系列，仅在上游明确要求替换参数时重试一次。
+    const requiresCompletion = /unsupported parameter:\s*['"`]?max_tokens\b[\s\S]*?\buse\s+['"`]?max_completion_tokens\b/i.test(message);
+    if (response.status !== 400 || !("max_tokens" in body) || !requiresCompletion) {
+      throw new Error(message);
+    }
+    body.max_completion_tokens = body.max_tokens;
+    delete body.max_tokens;
+    const retry = await send();
+    if (!retry.ok) throw new Error(upstreamErrorText(retry.status, await retry.text()));
+    return retry;
   }
   return response;
 }
 
 async function* openaiStream(row: LLMConfigRow, messages: ChatMessage[], params: ChatParams): AsyncGenerator<string> {
   const response = await openaiRequest(row, messages, params, true);
-  for await (const payload of iterateSSE(response)) {
-    if (payload === "[DONE]") return;
-    try {
-      const data = JSON.parse(payload) as {
-        choices?: { delta?: { content?: string }; message?: { content?: string } }[];
-      };
-      const text = data.choices?.[0]?.delta?.content ?? data.choices?.[0]?.message?.content;
-      if (text) yield text;
-    } catch {
-      // 忽略非 JSON 心跳行
-    }
-  }
+  yield* readModelStream(response, "openai");
 }
 
 async function openaiInvoke(row: LLMConfigRow, messages: ChatMessage[], params: ChatParams): Promise<string> {
   const response = await openaiRequest(row, messages, params, false);
-  const data = (await response.json()) as { choices?: { message?: { content?: string } }[] };
-  return data.choices?.[0]?.message?.content ?? "";
+  return readModelText(await response.json(), "openai");
 }
 
 // ---- Anthropic Messages 协议 ----
@@ -241,8 +220,8 @@ async function anthropicRequest(
     messages: turns,
     // 分层：模型配置 max_tokens 优先，调用方（全局默认）兜底；extra_params 展开在最后，显式设置最高优先
     max_tokens: row.max_tokens ?? params.maxTokens ?? 4096,
-    stream,
     ...extra,
+    stream,
   };
   if (system) body.system = system;
   if (params.temperature !== undefined && !("temperature" in extra)) {
@@ -266,24 +245,12 @@ async function anthropicRequest(
 
 async function* anthropicStream(row: LLMConfigRow, messages: ChatMessage[], params: ChatParams): AsyncGenerator<string> {
   const response = await anthropicRequest(row, messages, params, true);
-  for await (const payload of iterateSSE(response)) {
-    try {
-      const data = JSON.parse(payload) as {
-        type?: string;
-        delta?: { type?: string; text?: string };
-      };
-      if (data.type === "content_block_delta" && data.delta?.text) yield data.delta.text;
-      if (data.type === "message_stop") return;
-    } catch {
-      // 忽略非 JSON 行
-    }
-  }
+  yield* readModelStream(response, "anthropic");
 }
 
 async function anthropicInvoke(row: LLMConfigRow, messages: ChatMessage[], params: ChatParams): Promise<string> {
   const response = await anthropicRequest(row, messages, params, false);
-  const data = (await response.json()) as { content?: { type: string; text?: string }[] };
-  return (data.content ?? []).filter((b) => b.type === "text").map((b) => b.text ?? "").join("");
+  return readModelText(await response.json(), "anthropic");
 }
 
 // ---- 平台默认（内置 SDK） ----
@@ -348,11 +315,11 @@ async function* wrapStreamWithLogging(
   messages: ChatMessage[],
   startTime: number
 ): AsyncGenerator<string> {
-  let fullResponse = "";
+  let preview = "";
   let error: string | undefined;
   try {
     for await (const chunk of stream) {
-      fullResponse += chunk;
+      if (preview.length < 2000) preview += chunk.slice(0, 2000 - preview.length);
       yield chunk;
     }
   } catch (err) {
@@ -363,7 +330,7 @@ async function* wrapStreamWithLogging(
       provider,
       model: modelLabel,
       messages,
-      response: error ? undefined : fullResponse.slice(0, 2000),
+      response: error ? undefined : preview,
       latencyMs: Date.now() - startTime,
       error,
       stream: true,
@@ -421,7 +388,10 @@ export async function testConnection(row: LLMConfigRow): Promise<{ ok: boolean; 
   const started = Date.now();
   try {
     const messages: ChatMessage[] = [{ role: "user", content: "ping，请回复 pong" }];
-    const params: ChatParams = { maxTokens: 16, temperature: 0 };
+    const params: ChatParams = {
+      maxTokens: row.max_tokens ?? (needsMaxCompletionTokens(row.model) ? 512 : 16),
+      temperature: row.temperature ?? 0,
+    };
     const reply =
       row.provider === "anthropic" ? await anthropicInvoke(row, messages, params) : await openaiInvoke(row, messages, params);
     return { ok: true, latencyMs: Date.now() - started, reply: reply.slice(0, 100) };

@@ -4,7 +4,7 @@ import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
 import { invalidateLLMConfigCache, testConnection, type LLMConfigRow } from "@/lib/llm/provider";
-import { serializeConfig, normalizeReasoningEffort } from "@/app/api/llm-configs/route";
+import { finishConfigSave, normalizeReasoningEffort, validateModelOptions } from "../config";
 import { requireAdmin, isGuardFail } from "@/lib/auth/guard";
 
 export const runtime = "nodejs";
@@ -17,7 +17,10 @@ export async function PATCH(request: NextRequest, context: Ctx) {
   if (isGuardFail(guard)) return guard.response;
   const { id } = await context.params;
   const body = (await request.json()) as Record<string, unknown>;
+  const invalid = validateModelOptions(body);
+  if (invalid) return fail(invalid);
   const patch: Record<string, unknown> = {};
+  if ("provider" in body) patch.provider = body.provider;
   if (typeof body.name === "string" && body.name.trim()) patch.name = body.name.trim();
   if (typeof body.base_url === "string" && body.base_url.trim()) patch.base_url = body.base_url.trim();
   if (typeof body.model === "string" && body.model.trim()) patch.model = body.model.trim();
@@ -29,19 +32,15 @@ export async function PATCH(request: NextRequest, context: Ctx) {
     if (effort !== null && typeof effort === "object") return fail(effort.error);
     patch.reasoning_effort = effort;
   }
-  if (body.extra_params && typeof body.extra_params === "object") patch.extra_params = body.extra_params;
+  if ("extra_params" in body) patch.extra_params = body.extra_params;
   if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
   patch.updated_at = new Date().toISOString();
 
   const client = getSupabaseClient();
-  if (body.is_default === true) {
-    await client.from("llm_configs").update({ is_default: false }).eq("is_default", true);
-    patch.is_default = true;
-  }
+  if (typeof body.is_default === "boolean") patch.is_default = body.is_default;
   const { data, error } = await client.from("llm_configs").update(patch).eq("id", id).select().single();
   if (error) return fail(error.message, 500);
-  invalidateLLMConfigCache();
-  return ok(serializeConfig(data as Record<string, unknown>));
+  return finishConfigSave(client, data, patch.is_default === true);
 }
 
 export async function DELETE(request: NextRequest, context: Ctx) {
@@ -64,7 +63,6 @@ export async function POST(request: NextRequest, context: Ctx) {
   const client = getSupabaseClient();
 
   if (action === "default") {
-    await client.from("llm_configs").update({ is_default: false }).eq("is_default", true);
     const { data, error } = await client
       .from("llm_configs")
       .update({ is_default: true, enabled: true, updated_at: new Date().toISOString() })
@@ -72,8 +70,7 @@ export async function POST(request: NextRequest, context: Ctx) {
       .select()
       .single();
     if (error) return fail(error.message, 500);
-    invalidateLLMConfigCache();
-    return ok(serializeConfig(data as Record<string, unknown>));
+    return finishConfigSave(client, data, true);
   }
 
   if (action === "test") {

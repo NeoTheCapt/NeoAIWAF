@@ -1,7 +1,8 @@
 // 日志导出：CSV（最多 5000 行）
 
 import { NextRequest } from "next/server";
-import { buildLogQuery } from "../route";
+import { buildLogQuery, LogFilterError } from "../query";
+import { fail } from "@/lib/api";
 import { requireAdmin, isGuardFail } from "@/lib/auth/guard";
 
 export const runtime = "nodejs";
@@ -24,9 +25,7 @@ export async function GET(request: NextRequest) {
   if (isGuardFail(guard)) return guard.response;
   try {
     const sp = request.nextUrl.searchParams;
-    const { data, error } = await buildLogQuery(sp)
-      .order("created_at", { ascending: false })
-      .limit(5000);
+    const { data, error } = await buildLogQuery(sp, "csv").limit(5000);
     if (error) throw new Error(`导出日志失败: ${error.message}`);
 
     const headers = [
@@ -76,9 +75,7 @@ export async function GET(request: NextRequest) {
       },
     });
   } catch (err) {
-    return new Response(
-      JSON.stringify({ success: false, error: err instanceof Error ? err.message : "导出失败" }),
-      { status: 500, headers: { "content-type": "application/json" } }
-    );
+    if (err instanceof LogFilterError) return fail(err.message);
+    return fail(err instanceof Error ? err.message : "导出失败", 500);
   }
 }

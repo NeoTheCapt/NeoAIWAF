@@ -24,13 +24,23 @@ const HISTORY_LIMIT = 30;
 /** 读取会话保留天数（waf_settings.chat_retention_days，默认 7 天；<=0 视为永久保留） */
 export async function getChatRetentionDays(): Promise<number> {
   const client = getSupabaseClient();
-  const { data } = await client
+  const { data, error } = await client
     .from("waf_settings")
     .select("value")
     .eq("key", "chat_retention_days")
     .maybeSingle();
-  const days = Number(data?.value ?? DEFAULT_RETENTION_DAYS);
-  return Number.isFinite(days) ? days : DEFAULT_RETENTION_DAYS;
+  return retentionDays(data, Boolean(error));
+}
+
+// 仅在确认没有配置时采用默认值，读取异常或配置损坏时暂停清理。
+export function retentionDays(row: { value: unknown } | null, failed: boolean): number {
+  if (failed) return 0;
+  if (!row) return DEFAULT_RETENTION_DAYS;
+  if (typeof row.value !== "number" && typeof row.value !== "string") return 0;
+  const days = Number(row.value);
+  if (!Number.isSafeInteger(days) || days <= 0) return 0;
+  const cutoff = new Date(Date.now() - days * 86_400_000);
+  return Number.isFinite(cutoff.getTime()) ? days : 0;
 }
 
 /** 惰性清理过期会话（级联删除消息），在会话读写路径上调用 */
