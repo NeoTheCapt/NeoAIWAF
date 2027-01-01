@@ -92,3 +92,27 @@ test("流式输出截断或耗尽额度时，已有部分文字也不能当成�
     await assert.rejects(run(limit), /上限/);
   }
 });
+
+test("兼容流的单行 JSON 和结束标志无需再等空行或服务端断开", async () => {
+  for (const protocol of ["openai", "anthropic"] as const) {
+    const start = protocol === "openai"
+      ? '{"choices":[{"delta":{"content":"完整"}}]}'
+      : '{"type":"content_block_delta","delta":{"text":"完整"}}';
+    const end = protocol === "openai" ? "[DONE]" : '{"type":"message_stop"}';
+    const lines = [start, end];
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const line = lines.shift();
+        if (!line) throw new Error("结束标志后不应继续等待下一行");
+        controller.enqueue(new TextEncoder().encode("data: " + line + "\n"));
+      },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 });
+    const result = readModelStream(new Response(stream), protocol);
+    assert.equal((await result.next()).value, "完整");
+    assert.equal(lines.length, 1);
+    assert.equal((await result.next()).done, true);
+    assert.equal(cancelled, true);
+  }
+});

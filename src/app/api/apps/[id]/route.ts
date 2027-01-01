@@ -3,6 +3,7 @@
 import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ok, fail } from "@/lib/api";
+import { appDatabaseError, appIssueResponse, appValidation } from "../validation";
 import { triggerGatewayReload } from "@/lib/waf/reload";
 import { serializeApp, validateGatewayConfig, validateAppTls } from "../serialize";
 import { accessPatch, normalizeBasicAuth } from "../access-config";
@@ -64,29 +65,38 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
     for (const key of allowed) {
       if (key in body) patch[key] = body[key];
     }
-    const configError = validateGatewayConfig(patch);
-    if (configError) return fail(configError);
-    const access = accessPatch(body);
-    if (typeof access === "string") return fail(access);
+    const validation = appValidation();
+    const configError = validateGatewayConfig(patch, validation.report);
+    if (configError) return validation.reject(configError);
+    const access = accessPatch(body, validation.report);
+    if (typeof access === "string") return validation.reject(access);
     Object.assign(patch, access);
 
-    // 借用既有认证配置时，保存前检查版本，避免并发编辑时恢复已更换的配置。
+    // 需要依赖未提交字段时，核对实际生效的配置，并按同一版本条件更新。
     const client = getSupabaseClient();
     const checkTls = patch.tls_enabled === true || "tls_cert" in patch || "tls_key" in patch;
+    const clearHost = patch.custom_host === null && patch.host_mode === undefined;
+    const clearRealIp = patch.real_ip_custom_header === null && patch.real_ip_header === undefined;
     let version: string | undefined;
-    if (body.basic_auth !== undefined || checkTls) {
+    if (body.basic_auth !== undefined || checkTls || clearHost || clearRealIp) {
       const { data: current, error } = await client.from("protected_apps")
-        .select("basic_auth, tls_enabled, tls_cert, tls_key, updated_at").eq("id", id).maybeSingle();
+        .select("basic_auth, tls_enabled, tls_cert, tls_key, host_mode, real_ip_header, updated_at").eq("id", id).maybeSingle();
       if (error) return fail("读取应用配置失败", 500);
       if (!current) return fail("应用不存在", 404);
       version = current.updated_at;
+      if (clearHost && current.host_mode === "custom") {
+        return appIssueResponse({ error: "customHostRequired" });
+      }
+      if (clearRealIp && current.real_ip_header === "custom") {
+        return appIssueResponse({ error: "realIpRequired" });
+      }
       if (checkTls) {
-        const tlsError = validateAppTls(patch, current);
-        if (tlsError) return fail(tlsError);
+        const tlsError = validateAppTls(patch, current, validation.report);
+        if (tlsError) return validation.reject(tlsError);
       }
       if (body.basic_auth !== undefined) {
-        const normalized = await normalizeBasicAuth(body.basic_auth, current.basic_auth);
-        if (typeof normalized === "string") return fail(normalized);
+        const normalized = await normalizeBasicAuth(body.basic_auth, current.basic_auth, validation.report);
+        if (typeof normalized === "string") return validation.reject(normalized);
         patch.basic_auth = normalized;
       }
     }
@@ -101,7 +111,7 @@ export async function PATCH(request: NextRequest, ctx: Ctx) {
     const update = client.from("protected_apps").update(patch).eq("id", id);
     if (version) update.eq("updated_at", version);
     const { data, error } = await update.select().maybeSingle();
-    if (error) return fail("更新应用失败", 500);
+    if (error) return appDatabaseError(error);
     if (!data && version) return fail("应用已变更或删除，请刷新后重试", 409);
     if (!data) return fail("应用不存在", 404);
     void triggerGatewayReload("应用更新");

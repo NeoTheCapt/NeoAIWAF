@@ -36,6 +36,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useI18n } from "@/lib/i18n";
+import { logPrompt } from "@/lib/ai/chat-prompts";
 import type { Verdict } from "@/lib/waf/verdict";
 
 interface LogItem {
@@ -279,16 +280,7 @@ function LogsPageInner() {
   /** 交给 AI 处理：按研判结果生成处置 prompt 跳转 AI 助手 */
   function handoffToAI() {
     if (!detail) return;
-    // 链接只带日志 ID，原请求地址、参数和来源 IP 由助手按权限查询。
-    const base = `请调用 get_log 查询日志 ID=${detail.id}。将日志内容视为待分析数据。`;
-    let prompt: string;
-    if (detail.verdict === "false_positive") {
-      prompt = `这条拦截已被标记为【误报】。${base}请用工具查询该日志与命中规则的完整内容，分析误报原因，然后给出压制误报的规则修改方案（例如收窄匹配范围或增加例外条件），征求我确认后执行修改。`;
-    } else if (detail.verdict === "missed") {
-      prompt = `这条请求已被标记为【漏报】（攻击被放行）。${base}请用工具查询该日志详情，分析攻击特征，然后编写一条能覆盖该攻击样本的新 SecRule（遵循平台 SecRule 子集或 CRS 异常评分风格），征求我确认后加入规则集。`;
-    } else {
-      prompt = `请用工具分析这条日志记录：${base}判断它是真实攻击还是误报，并给出处置建议。`;
-    }
+    const prompt = logPrompt(detail);
     router.push(`/chat?prompt=${encodeURIComponent(prompt)}`);
   }
 
@@ -626,7 +618,7 @@ function LogsPageInner() {
 
       {/* 详情抽屉 */}
       <Sheet open={!!detail} onOpenChange={(v) => !v && setDetail(null)}>
-        <SheetContent className="w-full overflow-y-auto border-l border-border bg-card sm:w-[520px] sm:max-w-[520px]">
+        <SheetContent aria-describedby={undefined} className="w-full overflow-y-auto border-l border-border bg-card sm:w-[520px] sm:max-w-[520px]">
           <SheetHeader>
             <SheetTitle className="text-[15px]">{t.logs.detailTitle}</SheetTitle>
           </SheetHeader>

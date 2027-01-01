@@ -1,4 +1,4 @@
-import { dataLines } from "../sse";
+import { dataEvents } from "../sse";
 
 interface ModelResponse {
   error?: string | { message?: string };
@@ -42,18 +42,14 @@ export async function* readModelStream(response: Response, protocol: "openai" | 
   }
   let hasText = false;
   let finished = false;
-  for await (const payload of dataLines(response)) {
+  for await (const { payload, json } of dataEvents(response)) {
     if (payload === "[DONE]") {
       finished = true;
       break;
     }
     if (!payload || payload === "ping") continue;
-    let data: ModelResponse;
-    try {
-      data = JSON.parse(payload) as ModelResponse;
-    } catch {
-      throw new Error("模型流式响应格式错误");
-    }
+    if (json === undefined) throw new Error("模型流式响应格式错误");
+    const data = json as ModelResponse;
     checkResponse(data);
     if (protocol === "anthropic" && data.type === "message_stop") {
       finished = true;

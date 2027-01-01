@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ExternalLink, Globe, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { PageHeader } from "@/components/waf/page-header";
@@ -41,18 +41,22 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatTime } from "@/lib/format";
 import { useAuth } from "@/lib/auth/client";
 import { useI18n } from "@/lib/i18n";
+import type { RouteUpdate } from "@/lib/waf/route-input";
+import { isAppIssue, type AppIssue } from "@/lib/waf/app-issues";
+import { useAppFeedback } from "./app-feedback";
+import { EMPTY_FORM, locateAppIssue, prepareAppSave, savedAppSnapshot, type AppSnapshot } from "./app-save";
 import {
   EMPTY_ACCESS_FORM,
   accessFormFromApp,
-  accessFormToPayload,
   AccessRoutesTab,
   AccessControlTab,
   AccessHeadersTab,
   AccessLoggingTab,
   type AccessFormState,
+  type AppAccess,
 } from "./app-access-form";
 
-interface App {
+interface App extends AppAccess {
   id: string;
   name: string;
   slug: string;
@@ -71,13 +75,8 @@ interface App {
   upstream_timeout_sec: number;
   max_body_kb: number;
   tls_enabled: boolean;
-  tls_cert: string | null;
+  has_tls_cert: boolean;
   has_tls_key: boolean;
-  log_config: { headers: "all" | "none" | "list"; header_list: string[]; log_body: boolean; mask_headers: string[] } | null;
-  basic_auth: { enabled: boolean; realm: string; users: Array<{ username: string }> } | null;
-  ip_acl: { allow: string[]; deny: string[] } | null;
-  maintenance: { enabled: boolean; message: string } | null;
-  header_ops: { request_set: Record<string, string>; response_set: Record<string, string>; request_remove: string[]; response_remove: string[] } | null;
 }
 
 interface RuleSet {
@@ -98,31 +97,13 @@ interface ApiJson<T> {
   success: boolean;
   data?: T;
   error?: string;
+  issue?: unknown;
 }
-
-const EMPTY_FORM = {
-  name: "",
-  slug: "",
-  domain: "",
-  upstream_url: "",
-  description: "",
-  mode: "protection" as "protection" | "detection",
-  rule_set_id: "" as string,
-  real_ip_header: "remote" as "remote" | "x-forwarded-for" | "x-real-ip" | "custom",
-  real_ip_custom_header: "",
-  ws_enabled: false,
-  host_mode: "origin" as "origin" | "upstream" | "custom",
-  custom_host: "",
-  upstream_timeout_sec: 30,
-  max_body_kb: 1024,
-  tls_enabled: false,
-  tls_cert: "",
-  tls_key: "",
-};
 
 export default function AppsPage() {
   const [apps, setApps] = useState<App[] | null>(null);
   const [ruleSets, setRuleSets] = useState<RuleSet[]>([]);
+  const rulesById = useMemo(() => new Map(ruleSets.map(set => [set.id, set])), [ruleSets]);
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<App | null>(null);
@@ -132,11 +113,14 @@ export default function AppsPage() {
   const canEditRoutes = !!profile && profile.role === "admin";
   const [routesState, setRoutesState] = useState<"loading" | "ready" | "failed">("ready");
   const [retryRoutes, setRetryRoutes] = useState(0);
-  const [routesChanged, setRoutesChanged] = useState(false);
+  const [saved, setSaved] = useState<AppSnapshot | null>(null);
   const [createdId, setCreatedId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState<App | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [switching, setSwitching] = useState<ReadonlySet<string>>(() => new Set());
   const { t, fmt } = useI18n();
+  const { tab, setTab, banner, field, showIssue, reset, clearIssue } = useAppFeedback();
 
   const [loadFailed, setLoadFailed] = useState(false);
   const currentLoad = useRef<AbortController | null>(null);
@@ -150,10 +134,12 @@ export default function AppsPage() {
       const res = await fetch("/api/apps", { cache: "no-store", signal });
       const json = (await res.json()) as ApiJson<{ items: App[] }>;
       if (signal.aborted) return;
-      if (!json.success || !json.data) throw new Error(json.error ?? t.apps.loadFailed);
+      if (!res.ok || !json.success || !Array.isArray(json.data?.items)) throw new Error(json.error ?? t.apps.loadFailed);
       setApps(json.data.items);
     } catch {
       if (!signal.aborted) setLoadFailed(true);
+    } finally {
+      if (currentLoad.current === controller) currentLoad.current = null;
     }
   }, [t.apps.loadFailed]);
 
@@ -165,38 +151,42 @@ export default function AppsPage() {
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    async function loadOptions<T>(url: string, update: (value: T) => void) {
+    async function loadOptions<T>(url: string, failure: string, update: (value: T) => void) {
       try {
         const res = await fetch(url, { cache: "no-store", signal });
         const json = (await res.json()) as ApiJson<T>;
         if (signal.aborted) return;
-        if (json.success && json.data) update(json.data);
-        else toast.error(json.error ?? t.apps.loadFailed);
+        if (res.ok && json.success && json.data) update(json.data);
+        else toast.error(failure);
       } catch {
-        if (!signal.aborted) toast.error(t.apps.loadFailed);
+        if (!signal.aborted) toast.error(failure);
       }
     }
-    void loadOptions<{ items: RuleSet[] }>("/api/rulesets", data => setRuleSets(data.items));
-    void loadOptions<SystemInfo>("/api/system/info", setSysInfo);
+    void loadOptions<{ items: RuleSet[] }>("/api/rulesets", t.apps.rulesetLoadFailed, data => {
+      if (!Array.isArray(data.items)) throw new Error(t.apps.rulesetLoadFailed);
+      setRuleSets(data.items);
+    });
+    void loadOptions<SystemInfo>("/api/system/info", t.apps.systemLoadFailed, setSysInfo);
     return () => controller.abort();
-  }, [t.apps.loadFailed]);
+  }, [t.apps.rulesetLoadFailed, t.apps.systemLoadFailed]);
 
   function openCreate() {
+    reset();
     setEditing(null);
     setCreatedId(null);
     setRoutesState("ready");
-    setRoutesChanged(false);
+    setSaved(null);
     setForm(EMPTY_FORM);
     setAccessForm({ ...EMPTY_ACCESS_FORM });
     setDialogOpen(true);
   }
 
   function openEdit(app: App) {
+    reset();
     setEditing(app);
     setCreatedId(null);
     setRoutesState("loading");
-    setRoutesChanged(false);
-    setForm({
+    const initial = {
       name: app.name,
       slug: app.slug,
       domain: app.domain ?? "",
@@ -212,11 +202,13 @@ export default function AppsPage() {
       upstream_timeout_sec: app.upstream_timeout_sec ?? 30,
       max_body_kb: app.max_body_kb ?? 1024,
       tls_enabled: app.tls_enabled ?? false,
-      tls_cert: app.tls_cert ?? "",
+      tls_cert: "",
       tls_key: "",
-    });
-    // 访问控制配置回填（Basic Auth 用户仅回显用户名，密码留空表示不变）
-    setAccessForm(accessFormFromApp(app));
+    };
+    const access = accessFormFromApp(app);
+    setSaved({ form: initial, access });
+    setForm(initial);
+    setAccessForm(access);
     setDialogOpen(true);
   }
 
@@ -228,13 +220,15 @@ export default function AppsPage() {
       setRoutesState("loading");
       try {
         const res = await fetch(`/api/apps/${id}/routes`, { cache: "no-store", signal });
-        const json = (await res.json()) as ApiJson<{ items: AccessFormState["routes"] }>;
+        const json = (await res.json()) as ApiJson<RouteUpdate & { version?: string }>;
         if (signal.aborted) return;
         if (!res.ok || !json.success || !Array.isArray(json.data?.items)) {
           setRoutesState("failed");
           return;
         }
         const { routes } = accessFormFromApp({ routes: json.data.items });
+        const routeVersion = json.data.version;
+        setSaved(prev => prev && ({ ...prev, routeVersion, access: { ...prev.access, routes } }));
         setAccessForm(prev => ({ ...prev, routes }));
         setRoutesState("ready");
       } catch {
@@ -245,66 +239,79 @@ export default function AppsPage() {
     return () => controller.abort();
   }, [dialogOpen, editing, canEditRoutes, retryRoutes]);
 
+  function updateForm(patch: Partial<AppSnapshot["form"]>) {
+    clearIssue();
+    setForm(prev => ({ ...prev, ...patch }));
+  }
+
+  function updateAccess(next: AccessFormState) {
+    clearIssue();
+    setAccessForm(next);
+  }
+
   async function save() {
-    if (!form.name.trim() || !form.slug.trim() || !form.upstream_url.trim()) {
-      toast.error(t.apps.requiredTip);
-      return;
-    }
+    if (saving) return;
+    clearIssue();
     setSaving(true);
     let appSaved = false;
+    let savingRoutes = false;
+    let problem: AppIssue | null = null;
     try {
-      const existingId = editing?.id ?? createdId;
-      const accessBody = accessFormToPayload(accessForm);
-      const payload = {
-        name: form.name,
-        slug: form.slug,
-        domain: form.domain.trim() || null,
-        upstream_url: form.upstream_url,
-        description: form.description || null,
-        mode: form.mode,
-        rule_set_id: form.rule_set_id || null,
-        real_ip_header: form.real_ip_header,
-        real_ip_custom_header: form.real_ip_header === "custom" ? form.real_ip_custom_header.trim() : null,
-        ws_enabled: form.ws_enabled,
-        host_mode: form.host_mode,
-        custom_host: form.host_mode === "custom" ? form.custom_host.trim() : null,
-        upstream_timeout_sec: form.upstream_timeout_sec,
-        max_body_kb: form.max_body_kb,
-        tls_enabled: form.tls_enabled,
-        tls_cert: form.tls_cert.trim() || undefined,
-        tls_key: form.tls_key,
-        ...accessBody,
-      };
-      const res = await fetch(existingId ? `/api/apps/${existingId}` : "/api/apps", {
-        method: existingId ? "PATCH" : "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const json = (await res.json()) as ApiJson<{ id?: string }>;
-      if (!json.success) throw new Error(json.error ?? t.apps.saveFailed);
-      // 保存路由规则（全量替换语义）
-      const appId = existingId ?? json.data?.id;
-      if (!appId) throw new Error(t.apps.saveFailed);
-      appSaved = true;
-      if (!existingId) setCreatedId(appId);
-      if (canEditRoutes && routesChanged && routesState === "ready") {
+      const current = { form, access: accessForm };
+      const update = prepareAppSave(current, saved, canEditRoutes && routesState === "ready");
+      if (update.error) {
+        showIssue(update);
+        return;
+      }
+
+      let appId = editing?.id ?? createdId;
+      if (!appId || Object.keys(update.payload).length) {
+        const res = await fetch(appId ? `/api/apps/${appId}` : "/api/apps", {
+          method: appId ? "PATCH" : "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(update.payload),
+        });
+        const json = (await res.json()) as ApiJson<{ id?: string }>;
+        if (!res.ok || !json.success) {
+          if (isAppIssue(json.issue)) problem = locateAppIssue(json.issue, accessForm);
+          throw new Error(json.error ?? t.apps.saveFailed);
+        }
+        if (!appId) {
+          if (!json.data?.id) throw new Error(t.apps.saveFailed);
+          appId = json.data.id;
+          setCreatedId(appId);
+        }
+        appSaved = true;
+      }
+
+      if (update.routeUpdate) {
+        savingRoutes = true;
         const routesRes = await fetch(`/api/apps/${appId}/routes`, {
           method: "PUT",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ items: accessForm.routes }),
+          body: JSON.stringify(update.routeUpdate),
         });
         const routesJson = (await routesRes.json()) as ApiJson<unknown>;
-        if (!routesRes.ok || !routesJson.success) throw new Error(routesJson.error ?? t.apps.saveFailed);
+        if (!routesRes.ok || !routesJson.success) {
+          if (isAppIssue(routesJson.issue)) problem = routesJson.issue;
+          throw new Error(routesJson.error ?? t.apps.routesOnlyFailed);
+        }
       }
       toast.success(editing ? t.apps.updated : t.apps.created);
       setDialogOpen(false);
       load();
     } catch (err) {
+      if (problem) showIssue(problem);
+      else if (savingRoutes) setTab("tabRoutes");
       if (appSaved) {
+        const snapshot = savedAppSnapshot({ form, access: accessForm }, saved);
+        setSaved(snapshot);
+        setForm(snapshot.form);
+        setAccessForm({ ...snapshot.access, routes: accessForm.routes });
         void load();
-        toast.error(t.apps.routesSaveFailed, { description: err instanceof Error ? err.message : undefined });
-      } else {
-        toast.error(err instanceof Error ? err.message : t.apps.saveFailed);
+        toast.error(problem ? t.apps.routesNeedReview : t.apps.routesSaveFailed);
+      } else if (!problem) {
+        toast.error(savingRoutes ? t.apps.routesOnlyFailed : err instanceof Error ? err.message : t.apps.saveFailed);
       }
     } finally {
       setSaving(false);
@@ -312,6 +319,8 @@ export default function AppsPage() {
   }
 
   async function toggleEnabled(app: App) {
+    if (switching.has(app.id)) return;
+    setSwitching(ids => new Set(ids).add(app.id));
     try {
       const res = await fetch(`/api/apps/${app.id}`, {
         method: "PATCH",
@@ -319,35 +328,48 @@ export default function AppsPage() {
         body: JSON.stringify({ enabled: !app.enabled }),
       });
       const json = (await res.json()) as ApiJson<unknown>;
-      if (json.success) {
+      if (res.ok && json.success) {
         toast.success(
           app.enabled
             ? fmt(t.apps.disabledToast, { name: app.name })
             : fmt(t.apps.enabledToast, { name: app.name })
         );
-        load();
+        // 开关只改变当前行，无需重新拉取全部站点及规则集。
+        setApps(rows => rows?.map(row => row.id === app.id ? { ...row, enabled: !app.enabled } : row) ?? null);
+        // 较早发起的列表查询可能仍会返回旧状态。
+        if (currentLoad.current) void load();
       } else {
         toast.error(json.error ?? t.apps.opFailed);
       }
     } catch {
       toast.error(t.apps.opFailed);
+    } finally {
+      setSwitching(ids => {
+        const next = new Set(ids);
+        next.delete(app.id);
+        return next;
+      });
     }
   }
 
   async function remove() {
-    if (!deleting) return;
+    if (!deleting || removing) return;
+    setRemoving(true);
     try {
       const res = await fetch(`/api/apps/${deleting.id}`, { method: "DELETE" });
       const json = (await res.json()) as ApiJson<unknown>;
-      if (json.success) {
+      if (res.ok && json.success) {
         toast.success(t.apps.deleted);
         setDeleting(null);
-        load();
+        setApps(rows => rows?.filter(row => row.id !== deleting.id) ?? null);
+        if (currentLoad.current) void load();
       } else {
         toast.error(json.error ?? t.apps.deleteFailed);
       }
     } catch {
       toast.error(t.apps.deleteFailed);
+    } finally {
+      setRemoving(false);
     }
   }
 
@@ -423,7 +445,8 @@ export default function AppsPage() {
               </thead>
               <tbody>
                 {apps.map((app) => {
-                  const boundSet = ruleSets.find((s) => s.id === app.rule_set_id);
+                  const boundSet = app.rule_set_id ? rulesById.get(app.rule_set_id) : undefined;
+                  const busy = switching.has(app.id);
                   const previewUrl = sysInfo ? `${sysInfo.gateway.url}/${app.slug}/` : null;
                   return (
                     <tr key={app.id} className="row-glow border-b border-border/60 text-[13px]">
@@ -492,6 +515,9 @@ export default function AppsPage() {
                       <td className="py-3 pr-5">
                         <div className="flex items-center justify-end gap-1.5">
                           <Switch
+                            aria-label={fmt(t.apps.switchApp, { name: app.name })}
+                            aria-busy={busy}
+                            disabled={busy}
                             checked={app.enabled}
                             onCheckedChange={() => toggleEnabled(app)}
                           />
@@ -499,6 +525,8 @@ export default function AppsPage() {
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                            aria-label={fmt(t.apps.dialogEdit, { name: app.name })}
+                            disabled={busy}
                             onClick={() => openEdit(app)}
                           >
                             <Pencil className="h-3.5 w-3.5" />
@@ -507,6 +535,8 @@ export default function AppsPage() {
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                            aria-label={fmt(t.apps.deleteApp, { name: app.name })}
+                            disabled={busy}
                             onClick={() => setDeleting(app)}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -531,21 +561,23 @@ export default function AppsPage() {
               {editing ? fmt(t.apps.dialogEdit, { name: editing.name }) : t.apps.dialogCreate}
             </DialogTitle>
           </DialogHeader>
-          <Tabs defaultValue="basic" className="py-1">
-            <TabsList className={`grid w-full bg-raised ${canEditRoutes ? "grid-cols-5" : "grid-cols-4"}`}>
-              <TabsTrigger value="basic" className="text-[12px]">{t.apps.tabBasic}</TabsTrigger>
-              {canEditRoutes && <TabsTrigger value="routes" className="text-[12px]">{t.apps.tabRoutes}</TabsTrigger>}
-              <TabsTrigger value="access" className="text-[12px]">{t.apps.tabAccess}</TabsTrigger>
-              <TabsTrigger value="headers" className="text-[12px]">{t.apps.tabHeaders}</TabsTrigger>
-              <TabsTrigger value="logging" className="text-[12px]">{t.apps.tabLog}</TabsTrigger>
+          <Tabs value={tab} onValueChange={setTab} inert={saving} aria-busy={saving} className="min-w-0 py-1">
+            <TabsList className="flex h-auto w-full flex-wrap gap-1 bg-raised [&>button]:h-8 [&>button]:basis-auto">
+              <TabsTrigger value="tabBasic" className="text-[12px]">{t.apps.tabBasic}</TabsTrigger>
+              {canEditRoutes && <TabsTrigger value="tabRoutes" className="text-[12px]">{t.apps.tabRoutes}</TabsTrigger>}
+              <TabsTrigger value="tabAccess" className="text-[12px]">{t.apps.tabAccess}</TabsTrigger>
+              <TabsTrigger value="tabHeaders" className="text-[12px]">{t.apps.tabHeaders}</TabsTrigger>
+              <TabsTrigger value="tabLog" className="text-[12px]">{t.apps.tabLog}</TabsTrigger>
             </TabsList>
-            <TabsContent value="basic" className="mt-4 space-y-4">
+            {banner}
+            <TabsContent value="tabBasic" className="mt-4 space-y-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label className="text-[12px] text-muted-foreground">{t.apps.fieldName}</Label>
                 <Input
+                  {...field("fieldName")}
                   value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  onChange={(e) => updateForm({ name: e.target.value })}
                   placeholder={t.apps.fieldNamePlaceholder}
                   className="border-input bg-raised text-[13px]"
                 />
@@ -556,11 +588,13 @@ export default function AppsPage() {
                 </Label>
                 <Input
                   disabled={!!editing || !!createdId}
+                  {...field("fieldSlug")}
                   value={form.slug}
-                  onChange={(e) => setForm({ ...form, slug: e.target.value })}
+                  onChange={(e) => updateForm({ slug: e.target.value })}
                   placeholder="my-app"
                   className="border-input bg-raised font-mono text-[13px]"
                 />
+                <p className="text-[11px] text-muted-foreground">{t.apps.slugHint}</p>
               </div>
             </div>
             <div className="space-y-1.5">
@@ -568,22 +602,26 @@ export default function AppsPage() {
                 {t.apps.fieldDomain}
               </Label>
               <Input
+                {...field("fieldDomain")}
                 value={form.domain}
-                onChange={(e) => setForm({ ...form, domain: e.target.value })}
+                onChange={(e) => updateForm({ domain: e.target.value })}
                 placeholder={t.apps.fieldDomainPlaceholder}
                 className="border-input bg-raised font-mono text-[13px]"
               />
+              <p className="text-[11px] text-muted-foreground">{t.apps.domainHint}</p>
             </div>
             <div className="space-y-1.5">
               <Label className="text-[12px] text-muted-foreground">
                 {t.apps.fieldUpstream}
               </Label>
               <Input
+                {...field("fieldUpstream")}
                 value={form.upstream_url}
-                onChange={(e) => setForm({ ...form, upstream_url: e.target.value })}
+                onChange={(e) => updateForm({ upstream_url: e.target.value })}
                 placeholder="http://127.0.0.1:8080"
                 className="border-input bg-raised font-mono text-[13px]"
               />
+              <p className="text-[11px] text-muted-foreground">{t.apps.upstreamHint}</p>
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
@@ -591,10 +629,10 @@ export default function AppsPage() {
                 <Select
                   value={form.mode}
                   onValueChange={(v) =>
-                    setForm({ ...form, mode: v as "protection" | "detection" })
+                    updateForm({ mode: v as "protection" | "detection" })
                   }
                 >
-                  <SelectTrigger className="border-input bg-raised text-[13px]">
+                  <SelectTrigger {...field("fieldMode")} className="border-input bg-raised text-[13px]">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent className="border-border bg-popover">
@@ -608,10 +646,10 @@ export default function AppsPage() {
                 <Select
                   value={form.rule_set_id || "__default__"}
                   onValueChange={(v) =>
-                    setForm({ ...form, rule_set_id: v === "__default__" ? "" : v })
+                    updateForm({ rule_set_id: v === "__default__" ? "" : v })
                   }
                 >
-                  <SelectTrigger className="border-input bg-raised text-[13px]">
+                  <SelectTrigger {...field("fieldRuleset")} className="border-input bg-raised text-[13px]">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent className="border-border bg-popover">
@@ -629,8 +667,9 @@ export default function AppsPage() {
             <div className="space-y-1.5">
               <Label className="text-[12px] text-muted-foreground">{t.apps.fieldDescription}</Label>
               <Textarea
+                {...field("fieldDescription")}
                 value={form.description}
-                onChange={(e) => setForm({ ...form, description: e.target.value })}
+                onChange={(e) => updateForm({ description: e.target.value })}
                 placeholder={t.apps.fieldDescriptionPlaceholder}
                 rows={2}
                 className="border-input bg-raised text-[13px]"
@@ -654,10 +693,10 @@ export default function AppsPage() {
                   <Select
                     value={form.real_ip_header}
                     onValueChange={(v) =>
-                      setForm({ ...form, real_ip_header: v as typeof form.real_ip_header })
+                      updateForm({ real_ip_header: v as typeof form.real_ip_header })
                     }
                   >
-                    <SelectTrigger className="border-input bg-raised text-[13px]">
+                    <SelectTrigger {...field("realIpHeader")} className="border-input bg-raised text-[13px]">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent className="border-border bg-popover">
@@ -667,16 +706,17 @@ export default function AppsPage() {
                       <SelectItem value="custom">{t.apps.realIpCustom}</SelectItem>
                     </SelectContent>
                   </Select>
+                  <p className="text-[11px] text-muted-foreground">{t.apps.realIpHint}</p>
                 </div>
                 <div className="space-y-1.5">
                   <Label className="text-[12px] text-muted-foreground">{t.apps.hostMode}</Label>
                   <Select
                     value={form.host_mode}
                     onValueChange={(v) =>
-                      setForm({ ...form, host_mode: v as typeof form.host_mode })
+                      updateForm({ host_mode: v as typeof form.host_mode })
                     }
                   >
-                    <SelectTrigger className="border-input bg-raised text-[13px]">
+                    <SelectTrigger {...field("hostMode")} className="border-input bg-raised text-[13px]">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent className="border-border bg-popover">
@@ -690,8 +730,9 @@ export default function AppsPage() {
                   <div className="space-y-1.5">
                     <Label className="text-[12px] text-muted-foreground">{t.apps.realIpCustomHeader}</Label>
                     <Input
+                      {...field("realIpCustomHeader")}
                       value={form.real_ip_custom_header}
-                      onChange={(e) => setForm({ ...form, real_ip_custom_header: e.target.value })}
+                      onChange={(e) => updateForm({ real_ip_custom_header: e.target.value })}
                       placeholder={t.apps.realIpCustomPlaceholder}
                       className="border-input bg-raised font-mono text-[13px]"
                     />
@@ -701,15 +742,15 @@ export default function AppsPage() {
                   <div className="space-y-1.5">
                     <Label className="text-[12px] text-muted-foreground">{t.apps.hostCustom}</Label>
                     <Input
+                      {...field("hostCustom")}
                       value={form.custom_host}
-                      onChange={(e) => setForm({ ...form, custom_host: e.target.value })}
+                      onChange={(e) => updateForm({ custom_host: e.target.value })}
                       placeholder={t.apps.customHostPlaceholder}
                       className="border-input bg-raised font-mono text-[13px]"
                     />
                   </div>
                 )}
               </div>
-              <p className="text-[11px] text-muted-foreground">{t.apps.realIpHint}</p>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label className="text-[12px] text-muted-foreground">{t.apps.timeoutSec}</Label>
@@ -717,12 +758,14 @@ export default function AppsPage() {
                     type="number"
                     min={1}
                     max={600}
+                    {...field("timeoutSec")}
                     value={form.upstream_timeout_sec}
                     onChange={(e) =>
-                      setForm({ ...form, upstream_timeout_sec: Number(e.target.value) || 30 })
+                      updateForm({ upstream_timeout_sec: e.target.value ? Number(e.target.value) : 30 })
                     }
                     className="border-input bg-raised font-mono text-[13px]"
                   />
+                  <p className="text-[11px] text-muted-foreground">{t.apps.timeoutHint}</p>
                 </div>
                 <div className="space-y-1.5">
                   <Label className="text-[12px] text-muted-foreground">{t.apps.maxBodyKb}</Label>
@@ -730,23 +773,25 @@ export default function AppsPage() {
                     type="number"
                     min={1}
                     max={10240}
+                    {...field("maxBodyKb")}
                     value={form.max_body_kb}
                     onChange={(e) =>
-                      setForm({ ...form, max_body_kb: Number(e.target.value) || 1024 })
+                      updateForm({ max_body_kb: e.target.value ? Number(e.target.value) : 1024 })
                     }
                     className="border-input bg-raised font-mono text-[13px]"
                   />
+                  <p className="text-[11px] text-muted-foreground">{t.apps.maxBodyHint}</p>
                 </div>
               </div>
-              <p className="text-[11px] text-muted-foreground">{t.apps.maxBodyHint}</p>
               <div className="flex items-center justify-between rounded-md border border-line bg-raised px-3 py-2">
                 <div className="space-y-0.5">
                   <div className="text-[13px] font-medium">{t.apps.wsEnabled}</div>
                   <div className="text-[11px] text-muted-foreground">{t.apps.wsEnabledHint}</div>
                 </div>
                 <Switch
+                  {...field("wsEnabled")}
                   checked={form.ws_enabled}
-                  onCheckedChange={(v) => setForm({ ...form, ws_enabled: v })}
+                  onCheckedChange={(v) => updateForm({ ws_enabled: v })}
                 />
               </div>
             </div>
@@ -758,18 +803,25 @@ export default function AppsPage() {
                   {t.apps.sectionTls}
                 </div>
                 <Switch
+                  {...field("sectionTls")}
                   checked={form.tls_enabled}
-                  onCheckedChange={(v) => setForm({ ...form, tls_enabled: v })}
+                  onCheckedChange={(v) => updateForm({ tls_enabled: v })}
                 />
               </div>
               <p className="text-[11px] text-muted-foreground">{t.apps.tlsEnabledHint}</p>
               {form.tls_enabled && (
                 <>
                   <div className="space-y-1.5">
-                    <Label className="text-[12px] text-muted-foreground">{t.apps.tlsCert}</Label>
+                    <Label className="text-[12px] text-muted-foreground">
+                      {t.apps.tlsCert}
+                      {editing?.has_tls_cert && (
+                        <span className="ml-1 text-phosphor">{t.apps.tlsKeepHint}</span>
+                      )}
+                    </Label>
                     <Textarea
+                      {...field("tlsCert")}
                       value={form.tls_cert}
-                      onChange={(e) => setForm({ ...form, tls_cert: e.target.value })}
+                      onChange={(e) => updateForm({ tls_cert: e.target.value })}
                       placeholder={t.apps.tlsCertPlaceholder}
                       rows={3}
                       className="border-input bg-raised font-mono text-[11px]"
@@ -783,8 +835,9 @@ export default function AppsPage() {
                       )}
                     </Label>
                     <Textarea
+                      {...field("tlsKey")}
                       value={form.tls_key}
-                      onChange={(e) => setForm({ ...form, tls_key: e.target.value })}
+                      onChange={(e) => updateForm({ tls_key: e.target.value })}
                       placeholder={t.apps.tlsKeyPlaceholder}
                       rows={3}
                       className="border-input bg-raised font-mono text-[11px]"
@@ -794,12 +847,9 @@ export default function AppsPage() {
               )}
             </div>
             </TabsContent>
-            <TabsContent value="routes" className="mt-4">
+            <TabsContent value="tabRoutes" className="mt-4">
               {routesState === "ready" ? (
-                <AccessRoutesTab state={accessForm} onChange={(next) => {
-                  setAccessForm(next);
-                  setRoutesChanged(true);
-                }} t={t} />
+                <AccessRoutesTab state={accessForm} onChange={updateAccess} field={field} t={t} />
               ) : routesState === "loading" ? <Skeleton className="h-20" /> : (
                 <div role="alert" className="flex items-center gap-2">
                   {t.apps.routesLoadFailed}
@@ -807,14 +857,14 @@ export default function AppsPage() {
                 </div>
               )}
             </TabsContent>
-            <TabsContent value="access" className="mt-4">
-              <AccessControlTab state={accessForm} onChange={setAccessForm} t={t} />
+            <TabsContent value="tabAccess" className="mt-4">
+              <AccessControlTab state={accessForm} saved={saved?.access} onChange={updateAccess} field={field} t={t} />
             </TabsContent>
-            <TabsContent value="headers" className="mt-4">
-              <AccessHeadersTab state={accessForm} onChange={setAccessForm} t={t} />
+            <TabsContent value="tabHeaders" className="mt-4">
+              <AccessHeadersTab state={accessForm} onChange={updateAccess} field={field} t={t} />
             </TabsContent>
-            <TabsContent value="logging" className="mt-4">
-              <AccessLoggingTab state={accessForm} onChange={setAccessForm} t={t} />
+            <TabsContent value="tabLog" className="mt-4">
+              <AccessLoggingTab state={accessForm} onChange={updateAccess} field={field} t={t} />
             </TabsContent>
           </Tabs>
           <DialogFooter>
@@ -834,7 +884,7 @@ export default function AppsPage() {
       </Dialog>
 
       {/* 删除确认 */}
-      <AlertDialog open={!!deleting} onOpenChange={(v) => !v && setDeleting(null)}>
+      <AlertDialog open={!!deleting} onOpenChange={(open) => { if (!open && !removing) setDeleting(null); }}>
         <AlertDialogContent className="border-border bg-card">
           <AlertDialogHeader>
             <AlertDialogTitle className="text-[15px]">{t.apps.deleteTitle}</AlertDialogTitle>
@@ -843,9 +893,11 @@ export default function AppsPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="border-border bg-transparent">{t.common.cancel}</AlertDialogCancel>
+            <AlertDialogCancel disabled={removing} className="border-border bg-transparent">{t.common.cancel}</AlertDialogCancel>
             <AlertDialogAction
-              onClick={remove}
+              disabled={removing}
+              aria-busy={removing}
+              onClick={(event) => { event.preventDefault(); void remove(); }}
               className="bg-destructive text-white hover:bg-destructive/85"
             >
               {t.common.confirmDelete}

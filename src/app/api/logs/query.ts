@@ -26,6 +26,8 @@ export function buildLogQuery(sp: URLSearchParams, mode: "list" | "csv") {
   }
 
   const query = mode === "list" ? selectList() : selectCsv();
+  const id = sp.get("id");
+  const requestId = sp.get("request_id");
   const appId = sp.get("app_id");
   const action = sp.get("action");
   const category = sp.get("category");
@@ -34,6 +36,8 @@ export function buildLogQuery(sp: URLSearchParams, mode: "list" | "csv") {
   const q = sp.get("q");
   const verdict = sp.get("verdict");
 
+  if (id) query.eq("id", id);
+  if (requestId) query.eq("request_id", requestId);
   if (appId) query.eq("app_id", appId);
   if (action) query.eq("action", action);
   if (category) query.eq("category", category);

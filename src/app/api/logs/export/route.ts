@@ -1,5 +1,6 @@
 // 日志导出：CSV（最多 5000 行）
 
+import { csvField, LOG_CSV_HEADERS, LOG_EXPORT_LIMIT } from "@/lib/waf/log-csv";
 import { readPages } from "@/storage/database/pages";
 import { NextRequest } from "next/server";
 import { buildLogQuery, LogFilterError } from "../query";
@@ -9,18 +10,6 @@ import { requireAdmin, isGuardFail } from "@/lib/auth/guard";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-function csvEscape(value: unknown): string {
-  let s = value === null || value === undefined ? "" : String(value);
-  // 防止 CSV 公式注入：以 = + - @ 开头的值前加单引号
-  if (/^[=+\-@]/.test(s)) {
-    s = `'${s}`;
-  }
-  if (/[",\n\r]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
-}
-
 export async function GET(request: NextRequest) {
   const guard = await requireAdmin(request);
   if (isGuardFail(guard)) return guard.response;
@@ -28,24 +17,8 @@ export async function GET(request: NextRequest) {
     const sp = new URLSearchParams(request.nextUrl.searchParams);
     if (!sp.get("to")) sp.set("to", new Date().toISOString());
     const data = await readPages("导出日志", (from, to) =>
-      buildLogQuery(sp, "csv").range(from, to), 5000);
-
-    const headers = [
-      "时间",
-      "动作",
-      "客户端IP",
-      "方法",
-      "URI",
-      "命中规则ID",
-      "命中规则",
-      "分类",
-      "严重级别",
-      "状态码",
-      "耗时ms",
-      "User-Agent",
-      "请求ID",
-    ];
-    const lines = [headers.join(",")];
+      buildLogQuery(sp, "csv").range(from, to), LOG_EXPORT_LIMIT);
+    const lines = [LOG_CSV_HEADERS.join(",")];
     for (const row of data) {
       lines.push(
         [
@@ -63,7 +36,7 @@ export async function GET(request: NextRequest) {
           row.user_agent,
           row.request_id,
         ]
-          .map(csvEscape)
+          .map(csvField)
           .join(",")
       );
     }

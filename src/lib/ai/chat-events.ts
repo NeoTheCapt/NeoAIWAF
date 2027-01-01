@@ -1,4 +1,4 @@
-import { dataLines } from "../sse";
+import { dataEvents } from "../sse";
 
 export type ChatEvent =
   | { type: "session"; session_id: string }
@@ -50,27 +50,59 @@ export function chatResponse(
   });
 }
 
+export const validChatId = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
+
+/** UI 和 MCP 共用事件校验，渲染及挂起操作前先确认数据可用。 */
+function isChatEvent(value: unknown): value is ChatEvent {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const event = value as Record<string, unknown>;
+  switch (event.type) {
+    case "session": return validChatId(event.session_id);
+    case "delta": return typeof event.content === "string";
+    case "tool": return typeof event.name === "string" && !!event.name.trim()
+      && (event.status === "running" || event.status === "done" || event.status === "error")
+      && (event.summary === undefined || typeof event.summary === "string");
+    case "confirmation_required": return validChatId(event.confirmation_id)
+      && typeof event.tool === "string" && !!event.tool.trim() && typeof event.summary === "string"
+      && !!event.args && typeof event.args === "object" && !Array.isArray(event.args);
+    case "change_applied": return validChatId(event.change_id) && typeof event.summary === "string"
+      && (event.can_rollback === undefined || typeof event.can_rollback === "boolean");
+    case "error": return typeof event.message === "string";
+    case "done": return true;
+    default: return false;
+  }
+}
+
 export async function consumeChat(
   response: Response,
   onEvent: (event: ChatEvent) => void,
   interrupted: string,
   signal: AbortSignal,
+  // 新会话传 null，续聊传原 ID。旧版无持久化的调用不传此参数。
+  sessionId?: string | null,
 ): Promise<void> {
   if (!response.ok || !response.body) {
     const json = await response.json().catch(() => null);
-    throw new Error(json?.error ?? `HTTP ${response.status}`);
+    throw new Error(typeof json?.error === "string" ? json.error : `HTTP ${response.status}`);
   }
-  for await (const payload of dataLines(response)) {
+  let pending: Extract<ChatEvent, { type: "confirmation_required" }> | undefined;
+  for await (const { json: event } of dataEvents(response, signal)) {
     if (signal.aborted) return;
-    let event: ChatEvent;
-    try {
-      event = JSON.parse(payload) as ChatEvent;
-    } catch {
-      throw new Error(interrupted);
-    }
-    if (event.type === "done") return;
+    if (!isChatEvent(event)) throw new Error(interrupted);
     if (event.type === "error") throw new Error(event.message || interrupted);
-    onEvent(event);
+    if (event.type === "session") {
+      if (sessionId && sessionId !== event.session_id) throw new Error(interrupted);
+      sessionId = event.session_id;
+    }
+    if (sessionId === null) throw new Error(interrupted);
+    if (event.type === "done") {
+      if (pending) onEvent(pending);
+      return;
+    }
+    if (pending) throw new Error(interrupted);
+    // 只有完整结束的回合才能发起确认。已执行的变更仍要即时通知，防止总结中断后重复执行。
+    if (event.type === "confirmation_required") pending = event;
+    else onEvent(event);
   }
   if (!signal.aborted) throw new Error(interrupted);
 }

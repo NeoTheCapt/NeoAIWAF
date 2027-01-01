@@ -27,6 +27,7 @@ import { Badge } from "@/components/ui/badge";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
   DialogFooter,
@@ -52,6 +53,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/lib/auth/client";
 import { useAiGeneration } from "@/app/use-ai-generation";
+import { useRuleGeneration, useRuleTarget, type Candidate } from "./rule-generation";
 import { useI18n } from "@/lib/i18n";
 
 interface RuleSet {
@@ -107,7 +109,9 @@ export default function RulesPage() {
     archived: t.rules.statusArchived,
   };
   const [sets, setSets] = useState<RuleSet[] | null>(null);
-  const [activeSetId, setActiveSetId] = useState<string | null>(null);
+  const { activeSetId, setActiveSetId, revision: aiRevision, generating } = useRuleTarget();
+  const activeSet = sets?.find(s => s.id === activeSetId) ?? null;
+  const loadedSetId = activeSet?.id;
   const [rules, setRules] = useState<Rule[] | null>(null);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -168,13 +172,13 @@ export default function RulesPage() {
     }
     void load();
     return () => controller.abort();
-  }, [setsRevision, t.rules.loadSetsFailed]);
+  }, [setsRevision, aiRevision, setActiveSetId, t.rules.loadSetsFailed]);
 
   useEffect(() => {
-    if (!activeSetId) return;
+    if (!loadedSetId) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const sp = new URLSearchParams({ set_id: activeSetId, page: String(page), page_size: String(pageSize) });
+    const sp = new URLSearchParams({ set_id: loadedSetId, page: String(page), page_size: String(pageSize) });
     for (const [key, value] of Object.entries(filter)) {
       if (value) sp.set(key, value);
     }
@@ -206,9 +210,7 @@ export default function RulesPage() {
     }
     void load();
     return () => controller.abort();
-  }, [activeSetId, filter, page, rulesRevision, t.rules.loadRulesFailed]);
-
-  const activeSet = sets?.find((s) => s.id === activeSetId) ?? null;
+  }, [loadedSetId, aiRevision, filter, page, rulesRevision, t.rules.loadRulesFailed]);
 
   async function toggleRule(rule: Rule) {
     const res = await fetch(`/api/rules/${rule.id}`, {
@@ -392,11 +394,11 @@ export default function RulesPage() {
           variant="outline"
           size="sm"
           onClick={() => setAiOpen(true)}
-          disabled={generation === false}
+          disabled={generation === false || !sets}
           className="border-phosphor/40 bg-phosphor/10 text-phosphor hover:bg-phosphor/20"
         >
           <Sparkles className="mr-1 h-3.5 w-3.5" />
-          {generation === false ? t.common.aiDisabled : t.rules.aiGenerate}
+          {generation === false ? t.common.aiDisabled : generating ? t.rules.aiGenerating : t.rules.aiGenerate}
         </Button>
         <Button
           size="sm"
@@ -850,11 +852,7 @@ export default function RulesPage() {
       <AiGenerateDialog
         open={aiOpen}
         onOpenChange={setAiOpen}
-        ruleSetId={activeSetId}
-        onSaved={() => {
-          loadRules();
-          loadSets();
-        }}
+        ruleSet={activeSet}
       />
       <RuleTestDialog open={testOpen} onOpenChange={setTestOpen} />
     </div>
@@ -863,75 +861,67 @@ export default function RulesPage() {
 
 /* ---------------- AI 生成规则弹窗 ---------------- */
 
-interface Candidate {
-  sec_rule: string;
-  explanation: string;
-  valid: boolean;
-  error: string | null;
-}
-
 function AiGenerateDialog({
   open,
   onOpenChange,
-  ruleSetId,
-  onSaved,
+  ruleSet,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
-  ruleSetId: string | null;
-  onSaved: () => void;
+  ruleSet: RuleSet | null;
 }) {
-  const { t } = useI18n();
-  const [description, setDescription] = useState("");
-  const [intel, setIntel] = useState("");
-  const [generating, setGenerating] = useState(false);
-  const [candidates, setCandidates] = useState<Candidate[]>([]);
-  const [savedIdx, setSavedIdx] = useState<Set<number>>(new Set());
+  const { t, fmt } = useI18n();
+  const { draft, update, signal, refresh } = useRuleGeneration();
+  const { description, intel, generating, candidates, saving, error } = draft;
 
   async function generate() {
+    if (generating || saving !== null) return;
     if (!description.trim()) {
       toast.error(t.rules.aiDescRequired);
       return;
     }
-    setGenerating(true);
-    setCandidates([]);
-    setSavedIdx(new Set());
+    const requestSignal = signal();
+    update({ generating: true, candidates: [], error: undefined });
     try {
       const res = await fetch("/api/ai/generate-rule", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ description, threat_intel: intel || undefined, count: 3 }),
+        signal: requestSignal,
       });
       const json = (await res.json()) as ApiJson<{ candidates: Candidate[] }>;
-      if (!json.success || !json.data) throw new Error(json.error ?? t.rules.aiFailed);
-      setCandidates(json.data.candidates);
-      if (json.data.candidates.every((c) => !c.valid)) {
-        toast.warning(t.rules.aiAllInvalid);
-      }
+      if (requestSignal?.aborted) return;
+      if (!res.ok || !json.success || !json.data) throw new Error(json.error ?? t.rules.aiFailed);
+      update({ generating: false, candidates: json.data.candidates });
+      if (json.data.candidates.every(c => !c.valid)) toast.warning(t.rules.aiAllInvalid);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t.rules.aiFailed);
-    } finally {
-      setGenerating(false);
+      if (!requestSignal?.aborted) update({ generating: false, error: err instanceof Error ? err.message : t.rules.aiFailed });
     }
   }
 
-  async function adopt(c: Candidate, idx: number) {
-    if (!ruleSetId) {
+  async function adopt(candidate: Candidate, idx: number) {
+    if (saving !== null || generating || !candidate.valid || candidate.saved) return;
+    if (!ruleSet) {
       toast.error(t.rules.aiSelectSet);
       return;
     }
-    const res = await fetch("/api/rules", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ rule_set_id: ruleSetId, sec_rule: c.sec_rule, enabled: false }),
-    });
-    const json = (await res.json()) as ApiJson<unknown>;
-    if (json.success) {
+    const requestSignal = signal();
+    update({ saving: idx, error: undefined });
+    try {
+      const res = await fetch("/api/rules", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ rule_set_id: ruleSet.id, sec_rule: candidate.sec_rule, enabled: false }),
+        signal: requestSignal,
+      });
+      const json = (await res.json()) as ApiJson<unknown>;
+      if (requestSignal?.aborted) return;
+      if (!res.ok || !json.success) throw new Error(json.error ?? t.rules.aiAdoptFailed);
+      update({ saving: null, candidates: candidates.map((c, i) => i === idx ? { ...c, saved: true } : c) });
       toast.success(t.rules.aiAdopted);
-      setSavedIdx(new Set(savedIdx).add(idx));
-      onSaved();
-    } else {
-      toast.error(json.error ?? t.rules.aiAdoptFailed);
+      refresh();
+    } catch (err) {
+      if (!requestSignal?.aborted) update({ saving: null, error: err instanceof Error ? err.message : t.rules.aiAdoptFailed });
     }
   }
 
@@ -943,13 +933,16 @@ function AiGenerateDialog({
             <Sparkles className="h-4 w-4 text-phosphor" />
             {t.rules.aiTitle}
           </DialogTitle>
+          <DialogDescription>
+            {ruleSet ? fmt(t.rules.aiTarget, { name: ruleSet.name }) : t.rules.aiSelectSet}
+          </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-1.5">
             <Label className="text-[12px] text-muted-foreground">{t.rules.aiSceneLabel}</Label>
             <Textarea
               value={description}
-              onChange={(e) => setDescription(e.target.value)}
+              onChange={(e) => update({ description: e.target.value })}
               placeholder={t.rules.aiScenePlaceholder}
               rows={3}
               className="border-input bg-raised text-[13px]"
@@ -961,7 +954,7 @@ function AiGenerateDialog({
             </Label>
             <Textarea
               value={intel}
-              onChange={(e) => setIntel(e.target.value)}
+              onChange={(e) => update({ intel: e.target.value })}
               placeholder={t.rules.aiIntelPlaceholder}
               rows={2}
               className="border-input bg-raised font-mono text-[12px]"
@@ -969,7 +962,7 @@ function AiGenerateDialog({
           </div>
           <Button
             onClick={generate}
-            disabled={generating}
+            disabled={generating || saving !== null}
             size="sm"
             className="bg-phosphor text-[#04211d] hover:bg-phosphor/85"
           >
@@ -977,6 +970,7 @@ function AiGenerateDialog({
             {generating ? t.rules.aiGenerating : t.rules.aiGenerateBtn}
           </Button>
 
+          {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
           {candidates.length > 0 && (
             <div className="space-y-3 pt-2">
               {candidates.map((c, idx) => (
@@ -1002,11 +996,11 @@ function AiGenerateDialog({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={!c.valid || savedIdx.has(idx)}
+                      disabled={!c.valid || c.saved || saving !== null || !ruleSet}
                       onClick={() => adopt(c, idx)}
                       className="h-7 border-phosphor/40 bg-transparent text-[11.5px] text-phosphor hover:bg-phosphor/10"
                     >
-                      {savedIdx.has(idx) ? t.rules.aiAdoptedBtn : t.rules.aiAdoptBtn}
+                      {c.saved ? t.rules.aiAdoptedBtn : saving === idx ? t.common.saving : t.rules.aiAdoptBtn}
                     </Button>
                   </div>
                   <pre className="overflow-x-auto rounded border border-border bg-[#090e15] p-2.5 font-mono text-[11.5px] leading-relaxed text-foreground">

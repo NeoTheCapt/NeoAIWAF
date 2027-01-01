@@ -26,6 +26,9 @@
 
 ### AI Security Assistant
 
+- Replies continue when you switch console pages or chats in the same tab. Return to a chat to see progress, finish a draft or review a pending action. Log handoffs and audit requests each open a new chat.
+- After a page reload, the assistant uses the chat ID remembered for your account in that tab to load saved messages. Reloading cannot restore an in-progress reply, an unsent draft or a pending approval card.
+- If you leave the Rules page, return to the same rule set and reopen **AI Generate** to see progress and candidate rules.
 - Analysts and administrators can use 10 read tools. Administrators have 10 additional write tools for applications, rules, settings, verdicts, report archiving and rollback.
 - Text streams over SSE. Tool calls must occupy the entire reply. The initiating administrator must approve each write in the original session. Each approval can be used once. Pending approvals expire after 10 minutes or a process restart. Use session affinity with multiple instances.
 - Administrators can roll back changes from `change_logs` snapshots. Review conflicts before retrying. Rollback records cannot themselves be rolled back. Older snapshots can only restore application routes they recorded.
@@ -108,6 +111,14 @@
 
 ---
 
+## Agent integration with MCP
+
+Run `pnpm mcp:build` and launch the standalone `dist/mcp/stdio.cjs` with Node.js. The server connects to your console over HTTPS or local loopback and starts in read-only mode. Its 62 tools cover onboarding, route previews, rule debugging, log triage, AI sessions, audit reports, settings, and account management.
+
+Provide `NEOAIWAF_URL` and `NEOAIWAF_SESSION` through the host environment. Writes require `NEOAIWAF_MCP_WRITE=true` and a client that requests explicit approval through MCP forms. See the [setup guide, Codex configuration and permissions matrix](docs/mcp.md) in Chinese.
+
+---
+
 ## Quick Start
 
 ### Environment Variables
@@ -176,6 +187,7 @@ After deployment, check both `/_next/image` on the console and each mounted path
 │   │   ├── api/                   # REST: apps/rules/rulesets/logs/stats/settings/audit/
 │   │   │                          # chat/changes/llm-configs/system/ai
 │   │   └── */page.tsx             # Dashboard/Apps/Rules/Logs/Audit/Assistant/Settings
+│   ├── mcp/                       # Agent stdio server, tools, authorization and approvals
 │   ├── lib/
 │   │   ├── gateway/               # WAF gateway (all-in-one proxy + /__waf/inspect)
 │   │   ├── waf/                   # Engine: parser/operators/engine/store/seed/block-page/log

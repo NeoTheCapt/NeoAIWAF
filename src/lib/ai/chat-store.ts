@@ -96,6 +96,7 @@ export async function getSessionMessages(
     .select("id, session_id, role, content, created_at")
     .eq("session_id", id)
     .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
     .limit(limit);
   if (error) throw new Error(`查询会话消息失败: ${error.message}`);
   return ((data ?? []) as ChatMessageRow[]).reverse();
@@ -123,20 +124,25 @@ export async function appendMessage(
     .insert({ session_id: sessionId, role, content });
   if (error) throw new Error(`写入会话消息失败: ${error.message}`);
 
-  const session = await getSession(sessionId);
-  if (!session) return;
-  const patch: Record<string, unknown> = {
-    updated_at: new Date().toISOString(),
-    message_count: session.message_count + 1,
-  };
-  // 首条用户消息生成标题（取前 40 字符）
-  if (role === "user" && session.message_count === 0) {
-    const title = content.replace(/\s+/g, " ").trim().slice(0, 40);
-    if (title) patch.title = title;
+  // 一条消息只插入一次。多个标签页同时续聊时，计数冲突仅重读元信息，不能重新插入正文。
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const session = await getSession(sessionId);
+    if (!session) throw new Error("会话不存在或已过期");
+    const patch: Record<string, unknown> = {
+      updated_at: new Date().toISOString(),
+      message_count: session.message_count + 1,
+    };
+    if (role === "user" && session.message_count === 0) {
+      const title = content.replace(/\s+/g, " ").trim().slice(0, 40);
+      if (title) patch.title = title;
+    }
+    const { error: updateError, count } = await client
+      .from("chat_sessions")
+      .update(patch, { count: "exact" })
+      .eq("id", sessionId)
+      .eq("message_count", session.message_count);
+    if (updateError || count === null) throw new Error("消息已保存，无法确认会话计数，请刷新后核对");
+    if (count === 1) return;
   }
-  const { error: updateError } = await client
-    .from("chat_sessions")
-    .update(patch)
-    .eq("id", sessionId);
-  if (updateError) throw new Error(`更新会话元信息失败: ${updateError.message}`);
+  throw new Error("消息已保存，会话正在被其他请求更新，请刷新后核对");
 }

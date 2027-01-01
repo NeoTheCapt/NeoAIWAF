@@ -3,6 +3,7 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { zhCN, type Messages } from "./zh-CN";
 import { enUS } from "./en-US";
+import { formatMessage } from "./format";
 
 export type Lang = "zh-CN" | "en-US";
 
@@ -30,24 +31,25 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
   const [lang, setLangState] = useState<Lang>("zh-CN");
 
   useEffect(() => {
-    const saved = window.localStorage.getItem(STORAGE_KEY);
-    if (saved === "en-US" || saved === "zh-CN") setLangState(saved);
+    try {
+      const saved = window.localStorage.getItem(STORAGE_KEY);
+      if (saved === "en-US" || saved === "zh-CN") setLangState(saved);
+    } catch { /* 浏览器拒绝访问存储时仍可在本页切换语言 */ }
   }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
 
   const setLang = useCallback((next: Lang) => {
     setLangState(next);
-    window.localStorage.setItem(STORAGE_KEY, next);
-    document.documentElement.lang = next;
-  }, []);
-
-  const fmt = useCallback((template: string, vars: Record<string, string | number>) => {
-    return template.replace(/\{(\w+)\}/g, (_, k: string) =>
-      k in vars ? String(vars[k]) : `{${k}}`
-    );
+    try {
+      window.localStorage.setItem(STORAGE_KEY, next);
+    } catch { /* 保留内存中的选择 */ }
   }, []);
 
   return (
-    <I18nContext.Provider value={{ lang, t: PACKS[lang], setLang, fmt }}>
+    <I18nContext.Provider value={{ lang, t: PACKS[lang], setLang, fmt: formatMessage }}>
       {children}
     </I18nContext.Provider>
   );

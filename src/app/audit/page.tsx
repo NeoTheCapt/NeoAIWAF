@@ -20,6 +20,7 @@ import { formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/lib/i18n";
 import { useAuth } from "@/lib/auth/client";
+import { auditPrompt } from "@/lib/ai/chat-prompts";
 import { useAiGeneration } from "@/app/use-ai-generation";
 
 interface ReportMeta {
@@ -64,6 +65,7 @@ export default function AuditPage() {
   const pending = useRef<{ id: string; controller: AbortController } | null>(null);
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [deleting, setDeleting] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -74,7 +76,7 @@ export default function AuditPage() {
         const res = await fetch("/api/audit", { cache: "no-store", signal });
         const json = (await res.json()) as ApiJson<{ items: ReportMeta[] }>;
         if (signal.aborted) return;
-        if (res.ok && json.success && json.data) setReports(json.data.items);
+        if (res.ok && json.success && Array.isArray(json.data?.items)) setReports(json.data.items);
         else setFailed(true);
       } catch {
         if (!signal.aborted) setFailed(true);
@@ -88,16 +90,7 @@ export default function AuditPage() {
 
   /** 审计报告生成已并入 AI 助手：携带审计 prompt 模板跳转 */
   function generate() {
-    const hours = range === "24h" ? 24 : range === "7d" ? 24 * 7 : 24 * 30;
-    const prompt = [
-      `请生成最近 ${hours} 小时的安全审计报告，按以下步骤执行：`,
-      `1. 调用 get_stats（hours=${hours}）获取统计概览，调用 query_logs（action=blocked，hours=${hours}）分析攻击趋势`,
-      `2. 分析 TOP 攻击类型、来源 IP、目标路径，识别异常行为（扫描、撞库、单一 IP 高频）`,
-      `3. 检查误报线索（同一 IP 反复命中同一规则的疑似正常业务流量）`,
-      `4. 用 list_rulesets / get_settings 评估当前防护配置（规则集覆盖、引擎模式）`,
-      `5. 输出结构化审计报告（概览/攻击态势/异常行为/风险研判/处置建议）`,
-      isAdmin ? `6. 报告完成后调用 save_audit_report（range_hours=${hours}）保存归档（保存前我会确认）` : "只在当前会话展示报告。",
-    ].join("\n");
+    const prompt = auditPrompt(range, isAdmin);
     router.push(`/chat?template=audit&prompt=${encodeURIComponent(prompt)}`);
   }
 
@@ -120,8 +113,9 @@ export default function AuditPage() {
   }
 
   async function removeReport(report: ReportMeta) {
-    if (!window.confirm(fmt(t.audit.confirmDelete, { title: report.title }))) return;
+    if (deleting || !window.confirm(fmt(t.audit.confirmDelete, { title: report.title }))) return;
     const { id } = report;
+    setDeleting(id);
     try {
       const res = await fetch(`/api/audit?id=${id}`, { method: "DELETE" });
       const json = (await res.json()) as ApiJson<unknown>;
@@ -133,6 +127,8 @@ export default function AuditPage() {
       toast.success(t.audit.deleted);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t.audit.deleteFailed);
+    } finally {
+      setDeleting(null);
     }
   }
 
@@ -188,41 +184,41 @@ export default function AuditPage() {
                 <div
                   key={r.id}
                   className={cn(
-                    "group cursor-pointer rounded-md border px-3 py-2.5 transition-colors duration-150",
+                    "group flex items-center gap-1 rounded-md border pr-2 transition-colors duration-150",
                     detail?.id === r.id
                       ? "border-phosphor/40 bg-phosphor/5"
                       : "border-border hover:bg-raised"
                   )}
-                  onClick={() => openReport(r.id)}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[12.5px] font-medium text-foreground">
-                      {r.title}
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 cursor-pointer rounded-md py-2.5 pl-3 text-left focus-visible:ring-2 focus-visible:ring-phosphor"
+                    aria-current={detail?.id === r.id ? "true" : undefined}
+                    disabled={deleting === r.id}
+                    onClick={() => void openReport(r.id)}
+                  >
+                    <span className="block truncate text-[12.5px] font-medium text-foreground">{r.title}</span>
+                    <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10.5px] text-muted-foreground">
+                      <span>{formatTime(r.created_at)}</span>
+                      <span>{rangeLabel(r.range_hours, t.audit)}</span>
+                      {r.stats?.event_count != null && <span>{fmt(t.audit.summaryEvents, { count: r.stats.event_count })}</span>}
+                      {r.stats?.blocked !== undefined && (
+                        <span className="text-[#fb4d6d]">{fmt(t.audit.summaryBlocked, { count: r.stats.blocked })}</span>
+                      )}
                     </span>
-                    <div className="flex items-center gap-1">
-                      {isAdmin && <Button
-                        variant="ghost"
-                        size="icon"
-                        aria-label={t.common.delete}
-                        className="h-6 w-6 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void removeReport(r);
-                        }}
-                      >
-                        <Trash2 className="h-3 w-3 text-muted-foreground" />
-                      </Button>}
-                      <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-                    </div>
-                  </div>
-                  <div className="mt-1 flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground">
-                    <span>{formatTime(r.created_at)}</span>
-                    <span>{rangeLabel(r.range_hours, t.audit)}</span>
-                    {r.stats?.event_count != null && <span>{fmt(t.audit.summaryEvents, { count: r.stats.event_count })}</span>}
-                    {r.stats?.blocked !== undefined && (
-                      <span className="text-[#fb4d6d]">{fmt(t.audit.summaryBlocked, { count: r.stats.blocked })}</span>
-                    )}
-                  </div>
+                  </button>
+                  {isAdmin && <Button
+                    variant="ghost"
+                    size="icon"
+                    aria-label={fmt(t.audit.deleteReport, { title: r.title })}
+                    disabled={!!deleting}
+                    aria-busy={deleting === r.id}
+                    className="size-8 transition-opacity pointer-fine:size-6 pointer-fine:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                    onClick={() => void removeReport(r)}
+                  >
+                    <Trash2 className="h-3 w-3 text-muted-foreground" />
+                  </Button>}
+                  <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                 </div>
               ))
             )}

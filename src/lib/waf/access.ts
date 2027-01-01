@@ -1,12 +1,12 @@
 // 应用级访问控制与流量整形：路径路由 / IP ACL / Basic Auth / 维护模式 / 日志字段过滤
 // 一体化网关与 /__waf/inspect 外置检测端点共用（OpenResty 模式仅执行决策结果）
 
-import { matchesIp } from "./ip-range";
 import { logHeaders } from "./log-privacy";
+import { prepareAppRoutes } from "./routing";
 import { AsyncCache } from "../async-cache";
 import bcrypt from "bcryptjs";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
-import type { AppBasicAuth, AppHeaderOps, AppIpAcl, AppLogConfig, AppRouteRow } from "./types";
+import type { AppBasicAuth, AppHeaderOps, AppLogConfig, AppRouteRow } from "./types";
 
 /* ---------------- 路径路由规则（app_routes，15s 缓存热生效） ---------------- */
 
@@ -23,16 +23,14 @@ export async function loadAppRoutes(appId: string): Promise<AppRouteRow[]> {
 
 async function fetchAppRoutes(appId: string): Promise<AppRouteRow[]> {
   const client = getSupabaseClient();
-  const { data, error } = await client
+  const { data, error, count } = await client
     .from("app_routes")
-    .select("*")
+    .select("*", { count: "exact" })
     .eq("app_id", appId)
     .eq("enabled", true);
   if (error) throw new Error(error.message);
-  const routes = ((data ?? []) as AppRouteRow[]).sort(
-    (a, b) => b.path_prefix.length - a.path_prefix.length || b.priority - a.priority,
-  );
-  return routes;
+  if (!data || data.length !== count) throw new Error("路径路由返回不完整");
+  return prepareAppRoutes(data);
 }
 
 /** 管理端变更路由规则后调用，立即失效缓存（挂 reload 体系） */
@@ -40,55 +38,7 @@ export function invalidateAppRoutesCache(): void {
   appRoutesCache.clear();
 }
 
-export interface AppRouteMatch {
-  /** 命中规则的 upstream 基地址（去尾斜杠） */
-  upstreamBase: string;
-  /** 重写后的业务路径（未配置 rewrite_prefix 时为原路径） */
-  rewrittenPath: string;
-  route: AppRouteRow;
-}
-
-/** 段边界前缀匹配：/api 命中 /api 与 /api/users，不命中 /apix */
-function prefixMatches(pathname: string, prefix: string): boolean {
-  if (prefix === "/") return true;
-  if (!pathname.startsWith(prefix)) return false;
-  return pathname.length === prefix.length || pathname[prefix.length] === "/";
-}
-
-/** 匹配路径路由规则（routes 已预排序，取首个命中） */
-export function matchAppRoute(routes: AppRouteRow[], pathname: string): AppRouteMatch | null {
-  for (const route of routes) {
-    if (!prefixMatches(pathname, route.path_prefix)) continue;
-    let rewrittenPath = pathname;
-    const rewrite = route.rewrite_prefix?.trim();
-    if (rewrite) {
-      const rest = route.path_prefix === "/" && pathname !== "/" ? pathname : pathname.slice(route.path_prefix.length);
-      rewrittenPath = rewrite === "/" ? rest || "/" : rewrite.replace(/\/$/, "") + rest;
-      if (!rewrittenPath.startsWith("/")) rewrittenPath = `/${rewrittenPath}`;
-    }
-    return {
-      upstreamBase: route.upstream_url.replace(/\/$/, ""),
-      rewrittenPath,
-      route,
-    };
-  }
-  return null;
-}
-
-/* ---------------- IP 访问控制（CIDR / 单 IP） ---------------- */
-
-/**
- * IP ACL 判定：deny 命中 → "deny"；allow 非空且未命中 → "deny"（白名单语义）；
- * 否则 "allow"。acl 为空配置时直接 "allow"。
- */
-export function checkIpAcl(acl: AppIpAcl | null | undefined, clientIp: string): "allow" | "deny" {
-  if (!acl) return "allow";
-  const deny = acl.deny ?? [];
-  const allow = acl.allow ?? [];
-  if (matchesIp(deny, clientIp)) return "deny";
-  if (allow.length > 0 && !matchesIp(allow, clientIp)) return "deny";
-  return "allow";
-}
+export { checkIpAcl, matchAppRoute, type AppRouteMatch } from "./routing";
 
 /* ---------------- Basic Auth 校验 ---------------- */
 

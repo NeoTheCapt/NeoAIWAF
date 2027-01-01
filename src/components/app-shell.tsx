@@ -3,6 +3,8 @@
 import { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { ChatProvider } from "@/app/chat/chat-provider";
+import { RuleGenerationProvider } from "@/app/rules/rule-generation";
 import {
   Shield,
   LayoutDashboard,
@@ -226,6 +228,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <Sheet open={navOpen} onOpenChange={setNavOpen}>
         <SheetContent
           side="left"
+          aria-describedby={undefined}
           className="flex w-64 flex-col border-sidebar-border bg-sidebar p-0"
         >
           <SheetTitle className="sr-only">{t.nav.menu}</SheetTitle>
@@ -240,7 +243,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* 主内容区 */}
       <main className="min-w-0 flex-1 pt-14 lg:ml-56 lg:pt-0">
         <div className="grid-texture min-h-[calc(100vh-3.5rem)] px-4 py-4 sm:px-6 lg:min-h-screen lg:py-5">
-          {children}
+          <ChatProvider key={`${profile.userId}:${profile.role}`} userId={profile.userId}>
+            <RuleGenerationProvider>{children}</RuleGenerationProvider>
+          </ChatProvider>
         </div>
       </main>
     </div>

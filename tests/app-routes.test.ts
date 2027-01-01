@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { replaceRoutes } from "../src/app/api/apps/replace-routes";
+import { replaceRoutes, RouteConflict, routeVersion, RouteWriteUncertain } from "../src/app/api/apps/replace-routes";
 import { matchAppRoute } from "../src/lib/waf/access";
 import { accessFormFromApp } from "../src/app/apps/app-access-form";
 import { accessPatch, normalizeBasicAuth } from "../src/app/api/apps/access-config";
@@ -23,10 +23,11 @@ test("根路由重写保留路径分隔符，普通路由按段匹配", () => {
 
 test("新路由插入失败不删除原配置，重试只清理旧行", async () => {
   const removed: string[][] = [];
+  const live = new Set(["old"]);
   const store = {
-    currentIds: async () => ["old"],
-    insert: async () => ["new"],
-    remove: async (ids: string[]) => { removed.push(ids); },
+    currentIds: async () => [...live],
+    insert: async () => { live.add("new"); return ["new"]; },
+    remove: async (ids: string[]) => { removed.push(ids); ids.forEach(id => live.delete(id)); },
   };
   await assert.rejects(replaceRoutes({ ...store, insert: async () => { throw new Error("写入失败"); } }));
   assert.equal(removed.length, 0);
@@ -36,14 +37,17 @@ test("新路由插入失败不删除原配置，重试只清理旧行", async ()
 
 test("旧路由删除失败时撤销本次新增的行", async () => {
   const removed: string[][] = [];
+  const live = new Set(["old"]);
   await assert.rejects(replaceRoutes({
-    currentIds: async () => ["old"],
-    insert: async () => ["new"],
+    currentIds: async () => [...live],
+    insert: async () => { live.add("new"); return ["new"]; },
     remove: async ids => {
       removed.push(ids);
       if (ids.includes("old")) throw new Error("删除失败");
+      ids.forEach(id => live.delete(id));
     },
   }), /删除失败/);
+  assert.deepEqual([...live], ["old"]);
   assert.deepEqual(removed, [["old"], ["new"]]);
 });
 
@@ -101,4 +105,77 @@ test("应用接口在访问存储前拒绝无效的 WebSocket 开关和配置格
     assert.equal(create.status, 400);
     assert.equal(update.status, 400);
   }
+});
+
+test("同一站点并发替换路由不得把两次提交的列表拼在一起", async () => {
+  const live = new Set(["old"]);
+  const store = (id: string) => ({
+    currentIds: async () => [...live],
+    insert: async () => {
+      live.add(id);
+      return [id];
+    },
+    remove: async (ids: string[]) => { ids.forEach(key => live.delete(key)); },
+  });
+  const results = await Promise.allSettled([replaceRoutes(store("first")), replaceRoutes(store("second"))]);
+  assert.ok(results.some(r => r.status === "rejected"));
+  assert.equal(live.size, 1);
+  if (results.every(r => r.status === "rejected")) assert.deepEqual([...live], ["old"]);
+});
+
+test("旧路由已在存储中删除但返回时断线，不能再把新路由误删", async () => {
+  const live = new Set(["old"]);
+  await replaceRoutes({
+    currentIds: async () => [...live],
+    insert: async () => { live.add("new"); return ["new"]; },
+    remove: async ids => {
+      ids.forEach(id => live.delete(id));
+      if (ids.includes("old")) throw new Error("回包中断");
+    },
+  });
+  assert.deepEqual([...live], ["new"]);
+});
+
+test("版本比较与行顺序无关，覆盖旧表单和清空路由时先检查版本", async () => {
+  const live = new Set(["b", "a"]);
+  const version = routeVersion(["a", "b"]);
+  assert.equal(routeVersion([...live]), version);
+  let inserted = 0;
+  const store = {
+    currentIds: async () => [...live],
+    insert: async () => { inserted++; return []; },
+    remove: async (ids: string[]) => { for (const id of ids) live.delete(id); },
+  };
+  await assert.rejects(replaceRoutes(store, routeVersion(["a"])), RouteConflict);
+  await assert.rejects(replaceRoutes(store, "empty"), RouteConflict);
+  assert.equal(inserted, 0);
+  assert.equal(live.size, 2);
+  assert.equal(await replaceRoutes(store, version), "empty");
+  assert.equal(live.size, 0);
+  await assert.rejects(replaceRoutes(store, version), RouteConflict);
+  assert.equal(inserted, 1);
+});
+
+test("旧路由删除结果未知且无法回读时保留新路由，提示人工核对", async () => {
+  let lost = false;
+  const live = new Set(["old"]);
+  await assert.rejects(replaceRoutes({
+    currentIds: async () => {
+      if (lost) throw new Error("暂不可用");
+      return [...live];
+    },
+    insert: async () => { live.add("new"); return ["new"]; },
+    remove: async ids => {
+      for (const id of ids) live.delete(id);
+      lost = true;
+      throw new Error("暂不可用");
+    },
+  }), RouteWriteUncertain);
+  assert.deepEqual([...live], ["new"]);
+});
+
+test("HTTPS 未开启时拒绝隐式写入证书材料，关闭 HTTPS 仍能清除旧配置", () => {
+  assert.match(validateAppTls({ tls_cert: "invalid" }, { tls_enabled: false }) ?? "", /启用 HTTPS/);
+  assert.match(validateAppTls({ tls_enabled: false, tls_cert: "invalid" }) ?? "", /启用 HTTPS/);
+  assert.equal(validateAppTls({ tls_enabled: false }, { tls_enabled: true }), null);
 });

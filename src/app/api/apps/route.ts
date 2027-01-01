@@ -5,6 +5,7 @@ import { NextRequest } from "next/server";
 import { getSupabaseClient } from "@/storage/database/supabase-client";
 import { ensureSeed } from "@/lib/waf/seed";
 import { ok, fail } from "@/lib/api";
+import { appDatabaseError, appIssueResponse, appValidation } from "./validation";
 import { triggerGatewayReload } from "@/lib/waf/reload";
 import { serializeApp, validateGatewayConfig, validateAppTls } from "./serialize";
 import { accessPatch, normalizeBasicAuth } from "./access-config";
@@ -68,19 +69,18 @@ export async function POST(request: NextRequest) {
     };
 
     if (!body || typeof body !== "object" || Array.isArray(body)) return fail("应用参数格式错误");
-    if (typeof body.name !== "string" || !body.name.trim()) return fail("应用名称不能为空");
-    if (typeof body.slug !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(body.slug)) {
-      return fail("接入标识 slug 仅允许小写字母、数字与中划线");
-    }
-    if (!body.upstream_url) return fail("上游地址不能为空");
-    const configError = validateGatewayConfig(body);
-    if (configError) return fail(configError);
-    const tlsError = validateAppTls(body);
-    if (tlsError) return fail(tlsError);
-    const access = accessPatch(body);
-    if (typeof access === "string") return fail(access);
-    const normalizedBasicAuth = body.basic_auth !== undefined ? await normalizeBasicAuth(body.basic_auth, null) : undefined;
-    if (typeof normalizedBasicAuth === "string") return fail(normalizedBasicAuth);
+    if (typeof body.name !== "string" || !body.name.trim()) return appIssueResponse({ error: "nameRequired" });
+    if (!body.slug) return appIssueResponse({ error: "slugRequired" });
+    if (!body.upstream_url) return appIssueResponse({ error: "upstreamRequired" });
+    const validation = appValidation();
+    const configError = validateGatewayConfig(body, validation.report);
+    if (configError) return validation.reject(configError);
+    const tlsError = validateAppTls(body, {}, validation.report);
+    if (tlsError) return validation.reject(tlsError);
+    const access = accessPatch(body, validation.report);
+    if (typeof access === "string") return validation.reject(access);
+    const normalizedBasicAuth = body.basic_auth !== undefined ? await normalizeBasicAuth(body.basic_auth, null, validation.report) : undefined;
+    if (typeof normalizedBasicAuth === "string") return validation.reject(normalizedBasicAuth);
 
     await ensureSeed();
     const client = getSupabaseClient();
@@ -110,10 +110,7 @@ export async function POST(request: NextRequest) {
       })
       .select()
       .single();
-    if (error) {
-      if (error.code === "23505") return fail(`接入标识 "${body.slug}" 已被占用`);
-      throw new Error(`创建应用失败: ${error.message}`);
-    }
+    if (error) return appDatabaseError(error);
     void triggerGatewayReload("应用创建");
     return ok(serializeApp(data as unknown as Record<string, unknown>));
   } catch (err) {

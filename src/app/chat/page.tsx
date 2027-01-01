@@ -17,7 +17,6 @@ import {
   Trash2,
   MessageSquarePlus,
 } from "lucide-react";
-import { toast } from "sonner";
 import { PageHeader } from "@/components/waf/page-header";
 import { Markdown } from "@/components/waf/markdown";
 import { Button } from "@/components/ui/button";
@@ -33,307 +32,70 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { consumeChat, type ChatEvent } from "@/lib/ai/chat-events";
+import type { SessionItem } from "@/lib/ai/chat-client";
+import { PROMPT_TEMPLATES } from "@/lib/ai/chat-prompts";
+import { useChat } from "./chat-provider";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/lib/auth/client";
 import { useAiGeneration } from "@/app/use-ai-generation";
 import { useI18n } from "@/lib/i18n";
-
-interface ToolActivity {
-  name: string;
-  status: "running" | "done" | "error";
-}
-
-interface ConfirmationRequest {
-  id: string;
-  tool: string;
-  summary: string;
-  args: Record<string, unknown>;
-  resolved?: "submitted" | "approved" | "rejected";
-}
-
-interface ChangeRecord {
-  changeId: string;
-  canRollback: boolean;
-  summary: string;
-  rolledBack?: boolean;
-  rolling?: boolean;
-}
-
-interface Message {
-  role: "user" | "assistant";
-  content: string;
-  activities?: ToolActivity[];
-  confirmation?: ConfirmationRequest;
-  changes?: ChangeRecord[];
-}
-
-interface SessionItem {
-  id: string;
-  title: string;
-  message_count: number;
-  updated_at: string;
-}
-
-/** prompt 快捷模板（含 AI 安全审计）；prompt 为发给 LLM 的指令，固定中文 */
-const PROMPT_TEMPLATES = [
-  {
-    key: "audit",
-    prompt:
-      "请生成最近 24 小时的安全审计报告：先用工具获取统计与日志样本，分析攻击总量与趋势、攻击类型分布、TOP 来源 IP 与目标 URI、高危事件样本与对应规则命中情况，评估引擎检测有效性，最后给出按优先级排序的加固建议。用 markdown 结构化输出完整报告。",
-  },
-  {
-    key: "fp",
-    prompt:
-      "请分析最近的拦截日志，找出疑似误报的记录（如正常业务参数被规则命中），说明命中规则与原因，并给出压制误报的规则修改建议。",
-  },
-  {
-    key: "situation",
-    prompt: "当前平台的攻击态势如何？请查询统计数据与近期日志，总结主要攻击类型、来源与趋势，并给出防护建议。",
-  },
-  {
-    key: "secrule",
-    prompt: "帮我编写一条 SecRule：拦截请求参数中包含 ../ 路径穿越序列的攻击，要求对 URL 编码做解码转换后再匹配，命中记 5 分异常分。",
-  },
-] as const;
 
 function ChatPageInner() {
   const { t, fmt } = useI18n();
   const { profile } = useAuth();
   const isAdmin = !!profile && profile.role === "admin";
   const generation = useAiGeneration();
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [input, setInput] = useState("");
-  const [streaming, setStreaming] = useState(false);
-  const [sessions, setSessions] = useState<SessionItem[]>([]);
-  const [sessionId, setSessionId] = useState<string | null>(null);
+  const { client, state } = useChat();
+  const { messages, input, streaming, sessions, currentKey, selecting, deleting, canSend } = state;
   const [sessionSheetOpen, setSessionSheetOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SessionItem | null>(null);
-  const [deleting, setDeleting] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const listRef = useRef<AbortController | null>(null);
-  const [selecting, setSelecting] = useState(false);
+  const entered = useRef(false);
   const searchParams = useSearchParams();
-  const autoSentRef = useRef(false);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  async function loadSessions() {
-    listRef.current?.abort();
-    const controller = new AbortController();
-    listRef.current = controller;
-    try {
-      const res = await fetch("/api/chat/sessions", { signal: controller.signal });
-      const json = (await res.json()) as { success?: boolean; data?: { items: SessionItem[] } };
-      if (!controller.signal.aborted && json.success && json.data) setSessions(json.data.items);
-    } catch {
-      // 会话列表加载失败不阻断主流程
-    }
-  }
-
   useEffect(() => {
-    void loadSessions();
-    return () => {
-      listRef.current?.abort();
-      abortRef.current?.abort();
-    };
-  }, []);
-
-  /** 支持外部跳转携带 ?prompt=（如日志研判交接、审计页入口）自动发送一次 */
-  useEffect(() => {
-    const preset = searchParams.get("prompt");
-    if (!preset || autoSentRef.current) return;
-    const timer = setTimeout(() => {
-      autoSentRef.current = true;
-      void send(preset, searchParams.get("template") ?? undefined);
-    }, 0);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams]);
-
-  async function selectSession(id: string) {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setStreaming(false);
-    setSelecting(true);
-    setSessionSheetOpen(false);
-    try {
-      const res = await fetch(`/api/chat/sessions/${id}`, { signal: controller.signal });
-      const json = (await res.json()) as {
-        success?: boolean;
-        data?: { messages: { role: "user" | "assistant"; content: string }[] };
-        error?: string;
-      };
-      if (!res.ok || !json.success || !json.data) throw new Error(json.error ?? `HTTP ${res.status}`);
-      if (controller.signal.aborted) return;
-      setSessionId(id);
-      setMessages(json.data.messages.map((m) => ({ role: m.role, content: m.content })));
-    } catch (err) {
-      if (!controller.signal.aborted) toast.error(err instanceof Error ? err.message : t.chat.sessionLoadFailed);
-    } finally {
-      if (abortRef.current === controller) {
-        abortRef.current = null;
-        setSelecting(false);
+    // 消费日志移交、审计入口的提示词后原地清理参数，后退或刷新不会重复提交。
+    const timer = window.setTimeout(() => {
+      const url = new URL(window.location.href);
+      const prompt = url.searchParams.get("prompt")?.trim();
+      const template = url.searchParams.get("template") ?? undefined;
+      if (!prompt && entered.current) return;
+      entered.current = true;
+      if (prompt) {
+        url.searchParams.delete("prompt");
+        url.searchParams.delete("template");
+        window.history.replaceState(null, "", url.pathname + url.search + url.hash);
       }
-    }
-  }
+      client.enter(prompt ? { prompt, template } : undefined);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [client, searchParams]);
 
   function newSession() {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setSelecting(false);
-    setSessionId(null);
-    setMessages([]);
-    setInput("");
-    setStreaming(false);
+    client.newSession();
     setSessionSheetOpen(false);
+  }
+
+  function selectSession(id: string) {
+    setSessionSheetOpen(false);
+    void client.selectSession(id);
   }
 
   async function removeSession() {
     if (!deleteTarget) return;
-    setDeleting(true);
-    try {
-      const res = await fetch(`/api/chat/sessions/${deleteTarget.id}`, { method: "DELETE" });
-      const json = (await res.json()) as { success?: boolean; error?: string };
-      if (!res.ok || !json.success) throw new Error(json.error ?? `HTTP ${res.status}`);
-      toast.success(t.chat.sessionDeleted);
-      if (sessionId === deleteTarget.id) newSession();
-      listRef.current?.abort();
-      setSessions((prev) => prev.filter((s) => s.id !== deleteTarget.id));
-      void loadSessions();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : t.chat.opFailed);
-    } finally {
-      setDeleting(false);
-      setDeleteTarget(null);
-    }
-  }
-
-  function patchLastAssistant(patch: (m: Message) => Message) {
-    setMessages((prev) => {
-      const copy = [...prev];
-      const last = copy[copy.length - 1];
-      if (last && last.role === "assistant") copy[copy.length - 1] = patch(last);
-      return copy;
-    });
-  }
-
-  function handleEvent(event: ChatEvent): void {
-    if (event.type === "session" && event.session_id) {
-      // 后端自动创建的会话：记录 id 并刷新列表（标题由首条消息生成）
-      setSessionId(event.session_id);
-      if (!sessionId) void loadSessions();
-    } else if (event.type === "delta" && event.content) {
-      const delta = event.content;
-      patchLastAssistant((m) => ({ ...m, content: m.content + delta }));
-    } else if (event.type === "tool" && event.name) {
-      const { name, status = "running" } = event;
-      patchLastAssistant((m) => {
-        const activities = [...(m.activities ?? [])];
-        const idx = activities.findIndex((a) => a.name === name && a.status === "running");
-        if (status === "running" || idx === -1) {
-          activities.push({ name, status });
-        } else {
-          activities[idx] = { name, status };
-        }
-        return { ...m, activities };
-      });
-    } else if (event.type === "confirmation_required" && event.confirmation_id && event.tool) {
-      patchLastAssistant((m) => ({
-        ...m,
-        confirmation: {
-          id: event.confirmation_id,
-          tool: event.tool,
-          summary: event.summary ?? t.chat.confirmFallback,
-          args: event.args,
-        },
-      }));
-    } else if (event.type === "change_applied" && event.change_id) {
-      patchLastAssistant((m) => ({
-        ...m,
-        confirmation: m.confirmation ? { ...m.confirmation, resolved: "approved" } : undefined,
-        changes: [...(m.changes ?? []), { changeId: event.change_id, canRollback: event.can_rollback !== false, summary: event.summary ?? "" }],
-      }));
-    }
-  }
-
-  async function requestChat(path: string, payload: object, onAccepted?: () => void) {
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setStreaming(true);
-    try {
-      const res = await fetch(path, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...payload, session_id: sessionId ?? undefined }),
-        signal: controller.signal,
-      });
-      if (res.ok && !controller.signal.aborted) onAccepted?.();
-      await consumeChat(res, handleEvent, t.chat.interrupted, controller.signal);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      toast.error(err instanceof Error ? err.message : t.chat.chatFailed);
-      patchLastAssistant((m) => ({
-        ...m,
-        content: m.content || (m.confirmation || m.changes?.length ? "" : t.chat.answerFailed),
-        activities: m.activities?.map((a) => a.status === "running" ? { ...a, status: "error" } : a),
-      }));
-    } finally {
-      if (abortRef.current === controller && !controller.signal.aborted) {
-        abortRef.current = null;
-        setStreaming(false);
-        void loadSessions();
-      }
-    }
-  }
-
-  function send(text?: string, template?: string) {
-    const content = (text ?? input).trim();
-    if (!content || abortRef.current) return;
-    setInput("");
-    setMessages((prev) => [...prev, { role: "user", content }, { role: "assistant", content: "" }]);
-    void requestChat("/api/chat", { message: content, template });
-  }
-
-  function resolveConfirmation(approved: boolean) {
-    const confirmation = messages.at(-1)?.confirmation;
-    if (!confirmation || confirmation.resolved || abortRef.current) return;
-    void requestChat("/api/chat/confirm", { confirmation_id: confirmation.id, approved }, () => {
-      patchLastAssistant((m) => m.confirmation
-        ? { ...m, confirmation: { ...m.confirmation, resolved: approved ? "submitted" : "rejected" } }
-        : m);
-    });
-  }
-
-  async function rollbackChange(changeId: string) {
-    function updateChange(patch: Partial<ChangeRecord>) {
-      setMessages((prev) => prev.map((m) => {
-        if (!m.changes?.some((c) => c.changeId === changeId)) return m;
-        return { ...m, changes: m.changes.map((c) => c.changeId === changeId ? { ...c, ...patch } : c) };
-      }));
-    }
-    updateChange({ rolling: true });
-    try {
-      const res = await fetch(`/api/changes/${changeId}/rollback`, { method: "POST" });
-      const json = (await res.json()) as { success?: boolean; error?: string };
-      if (!res.ok || !json.success) throw new Error(json.error ?? `HTTP ${res.status}`);
-      toast.success(t.chat.rolledBackToast);
-      updateChange({ rolling: false, rolledBack: true });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : t.chat.rollbackFailed);
-      updateChange({ rolling: false });
-    }
+    await client.removeSession(deleteTarget.id);
+    setDeleteTarget(null);
   }
 
   /** 会话列表内容（桌面侧边栏与移动端抽屉共用） */
   function sessionList() {
     return (
       <div className="flex h-full flex-col">
-        <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
+        <div className="flex items-center justify-between border-b border-border py-2.5 pl-3 pr-12 lg:pr-3">
           <span className="font-mono text-[10.5px] uppercase tracking-widest text-muted-foreground">
             {t.chat.sessions}
           </span>
@@ -358,24 +120,38 @@ function ChatPageInner() {
                 key={s.id}
                 className={cn(
                   "group mb-0.5 flex w-full items-center gap-1 rounded-md border border-transparent px-2 py-1.5 text-left transition-colors",
-                  sessionId === s.id
+                  currentKey === s.id
                     ? "border-phosphor/30 bg-phosphor/10"
                     : "hover:bg-raised/60"
                 )}
               >
-                <button onClick={() => selectSession(s.id)} className="min-w-0 flex-1 text-left">
+                <button
+                  onClick={() => selectSession(s.id)}
+                  aria-current={currentKey === s.id ? "true" : undefined}
+                  disabled={deleting === s.id}
+                  className="min-w-0 flex-1 text-left"
+                >
                   <div className="truncate text-[12.5px] text-foreground">{s.title || t.chat.untitled}</div>
                   <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
-                    {fmt(t.chat.messageCount, { n: s.message_count })}
-                    {" · "}
-                    {new Date(s.updated_at).toLocaleDateString()}
+                    {s.streaming ? (
+                      <span className="inline-flex items-center gap-1 text-phosphor">
+                        <Loader2 className="h-3 w-3 animate-spin" />{t.chat.generating}
+                      </span>
+                    ) : s.pending ? (
+                      <span className="text-warning">{t.chat.pendingWrite}</span>
+                    ) : (
+                      <>
+                        {s.draft ? t.chat.draft : fmt(t.chat.messageCount, { n: s.message_count })}
+                        {s.updated_at && <>{" · "}{new Date(s.updated_at).toLocaleDateString()}</>}
+                      </>
+                    )}
                   </div>
                 </button>
                 <button
-                  disabled={selecting}
+                  disabled={selecting || !!deleting || s.busy}
                   onClick={() => setDeleteTarget(s)}
-                  className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-danger group-hover:opacity-100"
-                  aria-label={t.common.delete}
+                  className="shrink-0 rounded p-2 text-muted-foreground transition-opacity hover:text-danger pointer-fine:p-1 pointer-fine:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                  aria-label={fmt(t.chat.deleteSession, { title: s.title || t.chat.untitled })}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -421,7 +197,7 @@ function ChatPageInner() {
 
         {/* 会话抽屉（移动端） */}
         <Sheet open={sessionSheetOpen} onOpenChange={setSessionSheetOpen}>
-          <SheetContent side="left" className="w-72 border-border bg-card p-0">
+          <SheetContent side="left" aria-describedby={undefined} className="w-72 border-border bg-card p-0">
             <SheetTitle className="sr-only">{t.chat.sessions}</SheetTitle>
             {sessionList()}
           </SheetContent>
@@ -446,7 +222,8 @@ function ChatPageInner() {
               {PROMPT_TEMPLATES.filter(tpl => generation !== false || (tpl.key !== "audit" && tpl.key !== "secrule")).map((tpl) => (
                 <button
                   key={tpl.key}
-                  onClick={() => send(tpl.prompt, tpl.key)}
+                  disabled={!canSend}
+                  onClick={() => void client.send(tpl.prompt, tpl.key)}
                   className="rounded-md border border-border bg-raised/50 px-3 py-2.5 text-left transition-colors hover:border-phosphor/30"
                 >
                   <div className="font-mono text-[10.5px] uppercase tracking-widest text-phosphor">
@@ -475,7 +252,7 @@ function ChatPageInner() {
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="mb-1 font-mono text-[10.5px] uppercase tracking-widest text-muted-foreground">
-                    {m.role === "assistant" ? "NeoAI" : "You"}
+                    {m.role === "assistant" ? t.chat.assistant : t.chat.you}
                   </div>
 
                   {/* 工具活动 */}
@@ -531,8 +308,8 @@ function ChatPageInner() {
                             <div className="mt-2.5 flex gap-2">
                               <Button
                                 size="sm"
-                                disabled={streaming || selecting}
-                                onClick={() => resolveConfirmation(true)}
+                                disabled={streaming || selecting || deleting === currentKey}
+                                onClick={() => void client.confirm(true)}
                                 className="h-7 bg-phosphor text-[12px] text-black hover:bg-phosphor/90"
                               >
                                 <Check className="mr-1 h-3.5 w-3.5" />
@@ -541,8 +318,8 @@ function ChatPageInner() {
                               <Button
                                 size="sm"
                                 variant="outline"
-                                disabled={streaming || selecting}
-                                onClick={() => resolveConfirmation(false)}
+                                disabled={streaming || selecting || deleting === currentKey}
+                                onClick={() => void client.confirm(false)}
                                 className="h-7 border-danger/40 bg-transparent text-[12px] text-danger hover:bg-danger/10"
                               >
                                 <X className="mr-1 h-3.5 w-3.5" />
@@ -573,8 +350,8 @@ function ChatPageInner() {
                             <Button
                               size="sm"
                               variant="outline"
-                              disabled={c.rolling}
-                              onClick={() => rollbackChange(c.changeId)}
+                              disabled={c.rolling || deleting === currentKey}
+                              onClick={() => void client.rollback(c.changeId)}
                               className="h-6 border-border bg-transparent px-2 text-[11px] text-muted-foreground hover:text-foreground"
                             >
                               {c.rolling ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Undo2 className="mr-1 h-3 w-3" />}
@@ -590,9 +367,10 @@ function ChatPageInner() {
                     <div className={cn(streaming && i === messages.length - 1 && "stream-caret")}>
                       {m.content ? (
                         <Markdown content={m.content} />
-                      ) : m.activities?.some((a) => a.status === "running") || m.confirmation ? null : (
+                      ) : streaming && i === messages.length - 1 && !m.activities?.some(a => a.status === "running") && !m.confirmation ? (
                         <span className="text-[13px] text-muted-foreground">{t.chat.thinking}</span>
-                      )}
+                      ) : null}
+                      {m.error && <p role="alert" className="mt-2 text-[13px] text-danger">{m.error}</p>}
                     </div>
                   ) : (
                     <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-foreground">{m.content}</div>
@@ -607,23 +385,30 @@ function ChatPageInner() {
 
           {/* 输入区 */}
           <div className="mt-3 rounded-md border border-border bg-card p-3">
+            {(state.expired || (state.awaitingDecision && !streaming)) && (
+              <p role="status" className="mx-auto mb-2 max-w-3xl text-xs text-warning">
+                {state.expired ? t.chat.sessionExpired : t.chat.resolveFirst}
+              </p>
+            )}
             <div className="mx-auto flex max-w-3xl items-end gap-2">
               <Textarea
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                disabled={selecting || deleting === currentKey}
+                onChange={(e) => client.setInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
-                    send();
+                    void client.send();
                   }
                 }}
-                placeholder={t.chat.placeholder}
+                placeholder={selecting ? t.chat.loading : t.chat.placeholder}
                 className="min-h-[44px] flex-1 resize-none border-border bg-raised text-[13.5px] focus-visible:ring-phosphor/40"
                 rows={2}
               />
               <Button
-                onClick={() => send()}
-                disabled={streaming || selecting || !input.trim()}
+                aria-label={t.chat.send}
+                onClick={() => void client.send()}
+                disabled={!canSend || !input.trim()}
                 className="h-10 bg-phosphor px-4 text-black hover:bg-phosphor/90"
               >
                 {streaming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
@@ -637,16 +422,18 @@ function ChatPageInner() {
       <AlertDialog open={!!deleteTarget} onOpenChange={(open) => !open && !deleting && setDeleteTarget(null)}>
         <AlertDialogContent className="border-border bg-card">
           <AlertDialogHeader>
-            <AlertDialogTitle className="text-[15px]">{t.chat.deleteSessionTitle}</AlertDialogTitle>
+            <AlertDialogTitle className="break-words text-[15px]">
+              {fmt(t.chat.deleteSessionTitle, { title: deleteTarget?.title || t.chat.untitled })}
+            </AlertDialogTitle>
             <AlertDialogDescription className="text-[12.5px]">
               {t.chat.deleteSessionDesc}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting} className="border-border bg-transparent">{t.common.cancel}</AlertDialogCancel>
+            <AlertDialogCancel disabled={!!deleting} className="border-border bg-transparent">{t.common.cancel}</AlertDialogCancel>
             <AlertDialogAction
               onClick={(event) => { event.preventDefault(); void removeSession(); }}
-              disabled={deleting}
+              disabled={!!deleting}
               className="bg-danger text-white hover:bg-danger/90"
             >
               {deleting ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
